@@ -49,6 +49,7 @@ struct Dialogs {
     new_kind: SrcKind,
     new_path: String,
     new_ports: String,
+    new_runtime: String,
 
     place: bool,
     place_name: String,
@@ -60,6 +61,8 @@ struct Dialogs {
 
     host_setup: bool,
     sudo_pw: String,
+    setup_docker: bool,
+    setup_native: bool,
 
     steam: bool,
     steam_user: String,
@@ -101,6 +104,7 @@ impl Default for Dialogs {
             new_kind: SrcKind::Exe,
             new_path: String::new(),
             new_ports: String::new(),
+            new_runtime: "docker".into(),
             place: false,
             place_name: String::new(),
             place_kind: 0,
@@ -110,6 +114,8 @@ impl Default for Dialogs {
             place_pw: String::new(),
             host_setup: false,
             sudo_pw: String::new(),
+            setup_docker: true,
+            setup_native: false,
             steam: false,
             steam_user: String::new(),
             steam_pw: String::new(),
@@ -446,7 +452,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading("winebox");
                 ui.separator();
-                ui.label("Docker machine:");
+                ui.label("Server:");
                 let cur = self.cfg.current().map(|p| format!("{} ({})", p.name, p.target.label())).unwrap_or("none".into());
                 let mut pick = None;
                 egui::ComboBox::from_id_salt("place").selected_text(cur).width(260.0).show_ui(ui, |ui| {
@@ -471,10 +477,14 @@ impl App {
                     if ui.button("⟳ Check").clicked() {
                         self.check_health();
                     }
-                    if ui.button("🛠 Set up server").on_hover_text("install Docker, give your user access, turn on ntsync (asks the sudo password)").clicked() {
+                    if ui.button("🛠 Set up server").on_hover_text("Docker and/or the native runtime (Wine straight on the machine), ntsync (asks the sudo password)").clicked() {
                         self.dlg.host_setup = true;
+                        if let Some(h) = &self.health {
+                            self.dlg.setup_docker = !h.docker_ok() || h.needs_setup() && !h.native_ok;
+                            self.dlg.setup_native = !h.native_ok && h.docker_ok();
+                        }
                     }
-                    if ui.button("🧱 Rebuild image").on_hover_text("build the Wine image again (after a winebox update). Apps keep their data.").clicked() {
+                    if self.cfg.advanced && ui.button("🧱 Rebuild image").on_hover_text("build the Docker Wine image again (after a winebox update). Apps keep their data.").clicked() {
                         self.run("build image", |c| c.build_image(false));
                     }
                     ui.separator();
@@ -485,6 +495,11 @@ impl App {
                         self.dlg.load = true;
                     }
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.toggle_value(&mut self.cfg.advanced, "⚙ Advanced").on_hover_text("show every setting and tool").changed() {
+                        self.cfg.save();
+                    }
+                });
                 if busy {
                     ui.separator();
                     ui.spinner();
@@ -563,6 +578,7 @@ impl App {
                     self.dlg.new_name.clear();
                     self.dlg.new_path.clear();
                     self.dlg.new_template = keep_t;
+                    self.dlg.new_runtime = self.health.as_ref().map(|h| h.default_runtime()).unwrap_or("docker").to_string();
                 }
             });
             ui.separator();
@@ -594,30 +610,39 @@ impl App {
 
     fn app_panel(&mut self, ui: &mut egui::Ui) {
         let Some(app) = self.selected().cloned() else {
-            ui.centered_and_justified(|ui| ui.weak("select or create an app"));
+            self.welcome(ui);
             return;
         };
+        let adv = self.cfg.advanced;
         let name = app.name.clone();
+        let native = app.runtime() == "native";
         ui.horizontal(|ui| {
             ui.heading(&name);
+            ui.label(RichText::new(if native { " native " } else { " docker " }).small().background_color(ui.visuals().faint_bg_color))
+                .on_hover_text(if native { "runs with Wine straight on the machine (no Docker)" } else { "runs in a Docker container" });
             let st = app.short_state();
-            ui.colored_label(state_color(&st), &st);
-            ui.weak(&app.status);
+            dot(ui, state_color(&st));
+            ui.label(RichText::new(&st).strong());
+            if adv {
+                ui.weak(&app.status);
+            }
         });
+        ui.add_space(2.0);
+        // ---- main actions (always)
         ui.horizontal_wrapped(|ui| {
             let n = name.clone();
-            if ui.button("▶ Start").clicked() {
+            if ui.add(egui::Button::new(RichText::new("▶ Start").strong())).clicked() {
                 self.run(&format!("start {n}"), move |c| c.up(&n));
             }
             let n = name.clone();
-            if ui.button("⏹ Stop").on_hover_text("asks the program to close (saves), waits, then stops").clicked() {
+            if ui.button("⏹ Stop").on_hover_text("closes the program so it saves, waits, then stops").clicked() {
                 self.run(&format!("stop {n}"), move |c| c.down(&n));
             }
             let n = name.clone();
             if ui.button("🔄 Restart").clicked() {
                 self.run(&format!("restart {n}"), move |c| c.restart(&n));
             }
-            if ui.button("🖥 Open screen").on_hover_text("the app's desktop in your browser (needs Screen/VNC on)").clicked() {
+            if ui.button("🖥 Open screen").on_hover_text("the app's desktop in your browser (password filled in for you)").clicked() {
                 if let Some(c) = self.ctx() {
                     match c.open_screen(&name) {
                         Ok(Some(t)) => self.tunnels.push(t),
@@ -630,14 +655,22 @@ impl App {
                 self.bottom = Bottom::AppLog;
                 self.follow(&name);
             }
-            let setup_on = envfile::get(&app.env, "WB_MODE").as_deref() == Some("setup");
+            if ui.button("⌨ Console").on_hover_text(if native { "live console in a terminal (tmux): type commands into the server. Leave with Ctrl+B then D" } else { "live output in a terminal" }).clicked() {
+                if let Some(p) = self.place() {
+                    match open_terminal(&p.name, &["console", &name]) {
+                        Ok(()) => self.say("console opened in a terminal window (leave: Ctrl+B then D)"),
+                        Err(e) => self.say(&format!("✖ {e}")),
+                    }
+                }
+            }
             let n = name.clone();
-            if ui.button(if setup_on { "🔧 Leave setup mode" } else { "🔧 Setup mode" }).on_hover_text("starts the screen WITHOUT the program: for installers or first-time configuring").clicked() {
-                self.run(&format!("setup mode {n}"), move |c| c.setup_mode(&n, !setup_on));
+            if ui.button("⬆ Update").on_hover_text("stop (saves) -> download the newest version (Steam / download) -> start").clicked() {
+                self.run(&format!("update {n}"), move |c| c.update_now(&n));
             }
         });
+        // ---- files + safety
         ui.horizontal_wrapped(|ui| {
-            if ui.button("📂 Files").on_hover_text("open the app's data folder").clicked() {
+            if ui.button("📂 Files").on_hover_text("open the app's folder").clicked() {
                 if let Some(c) = self.ctx() {
                     match c.local_path(&name) {
                         Ok(Some(p)) => {
@@ -649,21 +682,21 @@ impl App {
                             if let Target::Ssh { host, .. } = &c.target {
                                 let url = format!("sftp://{host}{p}");
                                 ui.ctx().copy_text(url.clone());
-                                self.say(&format!("on the server: {p}  (copied {url} - paste into WinSCP/FileZilla/your file manager; or use Upload / Backup here)"));
+                                self.say(&format!("on the server: {p}  (copied {url}: paste into WinSCP/FileZilla/your file manager; or use Upload / Backup here)"));
                             }
                         }
                         Err(e) => self.say(&format!("✖ {e}")),
                     }
                 }
             }
-            if ui.button("⬆ Upload folder…").on_hover_text("copy a folder from this computer into the app").clicked() {
+            if ui.button("⬆ Upload folder…").on_hover_text("copy a folder from this computer into the app (a world, mods, the program)").clicked() {
                 self.dlg.upload = true;
             }
             let n = name.clone();
-            if ui.button("💾 Backup").on_hover_text("full backup on the Docker machine (backups/)").clicked() {
+            if ui.button("💾 Backup").on_hover_text("full backup on that machine (backups/)").clicked() {
                 self.run(&format!("backup {n}"), move |c| c.backup(&n, false).map(|_| ()));
             }
-            if ui.button("💾⬇ Saves to this PC…").on_hover_text("small backup (settings + saves, no game files) downloaded here").clicked() {
+            if ui.button("💾⬇ Saves to this PC…").on_hover_text("settings + saves (no game files) downloaded here").clicked() {
                 let n = name.clone();
                 if let Some(dir) = rfd::FileDialog::new().set_title("Folder for the backup").pick_folder() {
                     self.run(&format!("download saves of {n}"), move |c| {
@@ -682,19 +715,44 @@ impl App {
                     });
                 }
             }
-            if ui.button("🚚 Copy to another machine…").clicked() {
-                self.dlg.deploy = true;
-            }
-            if ui.button("🍷 Winetricks…").clicked() {
-                self.dlg.winetricks = true;
-            }
-            if ui.button("🔑 Steam login…").on_hover_text("paid games: log steamcmd into your account once").clicked() {
-                self.dlg.steam = true;
+            let login = app.get("STEAM_LOGIN");
+            if !app.get("STEAM_APP").is_empty() && (adv || !(login.is_empty() || login == "anonymous")) {
+                if ui.button("🔑 Steam login…").on_hover_text("paid games: log steamcmd into your Steam account once").clicked() {
+                    self.dlg.steam = true;
+                }
             }
             if ui.button(RichText::new("🗑 Delete").color(Color32::from_rgb(230, 100, 100))).clicked() {
                 self.dlg.delete = true;
             }
         });
+        // ---- advanced tools
+        if adv {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("advanced:");
+                let setup_on = envfile::get(&app.env, "WB_MODE").as_deref() == Some("setup");
+                let n = name.clone();
+                if ui.button(if setup_on { "🔧 Leave setup mode" } else { "🔧 Setup mode" }).on_hover_text("screen WITHOUT the program: for installers or first-time configuring").clicked() {
+                    self.run(&format!("setup mode {n}"), move |c| c.setup_mode(&n, !setup_on));
+                }
+                let n = name.clone();
+                if ui.button("🔎 Check for update").on_hover_text("only checks (Steam build / download / official version page)").clicked() {
+                    self.run(&format!("check update {n}"), move |c| c.check_update(&n));
+                }
+                if ui.button("🚚 Copy to another machine…").clicked() {
+                    self.dlg.deploy = true;
+                }
+                if ui.button("🍷 Winetricks…").clicked() {
+                    self.dlg.winetricks = true;
+                }
+                if ui.button("🐚 Shell").on_hover_text("a terminal inside the app (Wine environment)").clicked() {
+                    if let Some(p) = self.place() {
+                        if let Err(e) = open_terminal(&p.name, &["shell", &name]) {
+                            self.say(&format!("✖ {e}"));
+                        }
+                    }
+                }
+            });
+        }
         ui.separator();
 
         // ---------------- settings
@@ -705,7 +763,9 @@ impl App {
         let dirty = self.env_text != self.env_orig;
         ui.horizontal(|ui| {
             ui.strong("Settings");
-            ui.checkbox(&mut self.raw, "edit app.env directly");
+            if adv {
+                ui.checkbox(&mut self.raw, "edit app.env directly");
+            }
             if dirty {
                 ui.colored_label(Color32::from_rgb(230, 180, 60), "unsaved");
             }
@@ -719,7 +779,7 @@ impl App {
                 });
             }
             let n = name.clone();
-            if ui.add_enabled(dirty, egui::Button::new("💾 Save + restart")).clicked() {
+            if ui.add_enabled(dirty, egui::Button::new("💾 Save + restart")).on_hover_text("most settings only apply after a restart").clicked() {
                 let t = self.env_text.clone();
                 self.env_orig = t.clone();
                 self.run(&format!("save + restart {n}"), move |c| {
@@ -732,38 +792,110 @@ impl App {
             }
         });
         egui::ScrollArea::vertical().id_salt("settings").show(ui, |ui| {
-            if self.raw {
+            if adv && self.raw {
                 ui.add(egui::TextEdit::multiline(&mut self.env_text).code_editor().desired_width(f32::INFINITY).desired_rows(30));
             } else {
-                self.settings_form(ui);
+                self.settings_form(ui, adv);
             }
         });
     }
 
-    fn settings_form(&mut self, ui: &mut egui::Ui) {
-        const FIELDS: &[(&str, &str, &str)] = &[
-            ("EXE", "Program (.exe)", "path inside the app's data/app folder, e.g. Torch.Server.exe or bin/Server.exe"),
-            ("ARGS", "Arguments", "command-line arguments for the program"),
-            ("WB_PORTS", "Ports", "opened to the network: \"27016/udp 8080\" (same inside+outside) or \"28016:27016/udp\""),
-            ("STEAM_APP", "Steam app id", "steamcmd downloads/updates the WINDOWS version of this app id into data/app"),
-            ("STEAM_LOGIN", "Steam login", "anonymous for free servers; your username for paid ones (use Steam login… once)"),
-            ("STEAM_UPDATE", "Steam update", "start = check for updates on every start, never = install once"),
-            ("DOWNLOAD_URL", "Download URL", "zip/7z/tar/exe downloaded + unpacked into data/app once (e.g. Torch)"),
-            ("WINETRICKS", "Winetricks", "extra Windows parts installed once, e.g. dotnet48 vcrun2019 d3dcompiler_47"),
-            ("LINK_DIRS", "Linked folders", "keep saves outside Wine: users/{USER}/AppData/Roaming/Game=/data/saves;..."),
-            ("STOP_TIMEOUT", "Stop wait (s)", "how long to wait for the program to save + close"),
-            ("STOP_CLOSE_EXES", "Close first", "other .exe names to close (and wait for) before the main one, e.g. a game server under a web UI"),
-            ("STOP_CMD", "Stop command", "optional command for a clean save + exit"),
-            ("WB_VNC_PORT", "Screen port", "browser port for the screen (VNC)"),
-            ("VNC_PASSWORD", "Screen password", "needed if you open the screen port to the network"),
-            ("SCREEN", "Screen size", "virtual screen, e.g. 1280x720x24"),
-            ("WB_CPUS", "CPU limit", "e.g. 4 (empty = no limit)"),
-            ("WB_MEMORY", "RAM limit", "e.g. 8g (empty = no limit)"),
-            ("WB_SIDECAR_PORTS", "Helper ports", "ports for the helper container (Node.js API etc.)"),
+    /// shown when there is no app yet / none selected
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            ui.heading("Run Windows game servers on Linux");
+            ui.add_space(10.0);
+            let h = self.health.clone();
+            let step = |ui: &mut egui::Ui, done: bool, text: &str| {
+                ui.label(RichText::new(format!("{} {text}", if done { "✔" } else { "○" })).size(16.0).color(if done { Color32::from_rgb(80, 200, 120) } else { ui.visuals().text_color() }));
+            };
+            step(ui, self.cfg.current().is_some(), "1. Add the machine that runs the servers (➕ Add at the top)");
+            step(ui, h.as_ref().is_some_and(|h| h.docker_ok() || h.native_ok), "2. Set it up once (🛠 Set up server): Docker, or Native without Docker");
+            step(ui, !self.apps.is_empty(), "3. Make an app (➕ New app): pick a game template or any .exe");
+            step(ui, self.apps.iter().any(|a| a.running()), "4. ▶ Start it, watch 📜 Logs, open 🖥 the screen");
+            ui.add_space(14.0);
+            if self.cfg.current().is_some() && ui.button(RichText::new("➕ New app").size(18.0)).clicked() {
+                self.dlg.new_app = true;
+                self.dlg.new_runtime = self.health.as_ref().map(|h| h.default_runtime()).unwrap_or("docker").to_string();
+            }
+            if !self.apps.is_empty() {
+                ui.weak("or pick an app on the left");
+            }
+        });
+    }
+
+    fn settings_form(&mut self, ui: &mut egui::Ui, adv: bool) {
+        // (key, label, hint, simple) - simple ones show in Simple mode, all in Advanced
+        const FIELDS: &[(&str, &str, &str, bool)] = &[
+            ("WORLD_NAME", "World name", "Space Engineers: name of the world made on first start", true),
+            ("NEW_WORLD", "New world from", "scenario for the first world: Star System, Earth Planet, Empty World, ...", true),
+            ("MAX_PLAYERS", "Max players", "for a new world", true),
+            ("EXE", "Program (.exe)", "path inside the app's data/app folder, e.g. Torch.Server.exe or bin/Server.exe", true),
+            ("ARGS", "Arguments", "command-line arguments for the program", true),
+            ("WB_PORTS", "Ports", "game ports opened to the network, e.g. \"27016/udp 8080\"", true),
+            ("VNC_PASSWORD", "Screen password", "password for the browser screen (first 8 characters count)", true),
+            ("STEAM_APP", "Steam app id", "steamcmd downloads/updates the WINDOWS version of this app id into data/app", false),
+            ("STEAM_LOGIN", "Steam login", "anonymous for free servers; your username for paid ones (use Steam login… once)", false),
+            ("STEAM_UPDATE", "Steam update", "start = check for updates on every start, never = install once", false),
+            ("DOWNLOAD_URL", "Download URL", "zip/7z/tar/exe downloaded + unpacked into data/app (e.g. Torch)", false),
+            ("DOWNLOAD_UPDATE", "Download update", "start = get a new build on every start when the server has one, never = keep", false),
+            ("UPDATE_NOTICE_URL", "Version page", "official page that shows the newest version (only tells you)", false),
+            ("UPDATE_WARN_CMD", "Before update", "command run before an automatic update stops the server (e.g. a chat warning)", false),
+            ("WINETRICKS", "Winetricks", "extra Windows parts installed once, e.g. dotnet48 vcrun2019 d3dcompiler_47", false),
+            ("LINK_DIRS", "Linked folders", "keep saves outside Wine: users/{USER}/AppData/Roaming/Game=/data/saves;...", false),
+            ("SAVE_DIRS", "Save folders", "folders in data/ kept by 'Saves to this PC'", false),
+            ("STOP_TIMEOUT", "Stop wait (s)", "how long to wait for the program to save + close", false),
+            ("STOP_CLOSE_EXES", "Close first", "other .exe names to close (and wait for) before the main one", false),
+            ("STOP_CMD", "Stop command", "optional command for a clean save + exit", false),
+            ("PRESTART_CMD", "Before start", "command run before the program starts", false),
+            ("WB_VNC_PORT", "Screen port", "browser port for the screen", false),
+            ("WB_VNC_BIND", "Screen open to", "127.0.0.1 = only this machine (use Open screen); 0.0.0.0 = your network (set a password!)", false),
+            ("SCREEN", "Screen size", "virtual screen, e.g. 1280x720x24", false),
+            ("WB_CPUS", "CPU limit", "e.g. 4 (empty = no limit)", false),
+            ("WB_MEMORY", "RAM limit", "e.g. 8g (empty = no limit)", false),
+            ("WB_SIDECAR_PORTS", "Helper ports", "ports for the helper (Node.js API etc.)", false),
         ];
         let mut t = self.env_text.clone();
         egui::Grid::new("form").num_columns(2).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
-            for (key, label, hint) in [("VNC", "Screen (VNC)", "a virtual desktop you can open in the browser (Open screen)"), ("WB_SIDECAR", "Helper container", "runs your Node.js (etc.) script from the app's sidecar/ folder next to it")] {
+            ui.label("Runs with").on_hover_text("Docker or native (Wine straight on the machine). Stop the app before switching; its files stay the same.");
+            let mut rt = envfile::get_or(&t, "WB_RUNTIME", "docker");
+            ui.horizontal(|ui| {
+                let a = ui.radio_value(&mut rt, "docker".to_string(), "Docker").changed();
+                let b = ui.radio_value(&mut rt, "native".to_string(), "Native (no Docker, Linux)").changed();
+                if a || b {
+                    t = envfile::set(&t, "WB_RUNTIME", &rt);
+                }
+            });
+            ui.end_row();
+
+            ui.label("Auto update").on_hover_text("check for a new version; if there is one: stop (saves), update, start");
+            let mut au = envfile::get_or(&t, "AUTO_UPDATE", "off");
+            let before = au.clone();
+            egui::ComboBox::from_id_salt("au")
+                .selected_text(match au.as_str() {
+                    "off" => "off".to_string(),
+                    "daily@05:00" => "every night at 5:00".to_string(),
+                    "every:6h" => "every 6 hours".to_string(),
+                    "every:1h" => "every hour".to_string(),
+                    o => o.to_string(),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut au, "off".to_string(), "off");
+                    ui.selectable_value(&mut au, "daily@05:00".to_string(), "every night at 5:00");
+                    ui.selectable_value(&mut au, "every:6h".to_string(), "every 6 hours");
+                    ui.selectable_value(&mut au, "every:1h".to_string(), "every hour");
+                });
+            if au != before {
+                t = envfile::set(&t, "AUTO_UPDATE", &au);
+            }
+            ui.end_row();
+
+            let mut bools = vec![("VNC", "Screen (VNC)", "a virtual desktop you can open in the browser (Open screen)")];
+            if adv {
+                bools.push(("WB_SIDECAR", "Helper", "runs your Node.js (etc.) script from the app's sidecar/ folder next to it"));
+            }
+            for (key, label, hint) in bools {
                 ui.label(label).on_hover_text(hint);
                 let mut on = envfile::get_or(&t, key, "0") == "1";
                 if ui.checkbox(&mut on, "").on_hover_text(hint).changed() {
@@ -771,7 +903,14 @@ impl App {
                 }
                 ui.end_row();
             }
-            for (key, label, hint) in FIELDS {
+            for (key, label, hint, simple) in FIELDS {
+                if !adv && !*simple {
+                    continue;
+                }
+                // template-specific fields only when the app has them
+                if matches!(*key, "WORLD_NAME" | "NEW_WORLD" | "MAX_PLAYERS") && envfile::get(&t, key).is_none() {
+                    continue;
+                }
                 ui.label(*label).on_hover_text(*hint);
                 let mut v = envfile::get(&t, key).unwrap_or_default();
                 if ui.add(egui::TextEdit::singleline(&mut v).desired_width(f32::INFINITY).hint_text(*hint)).on_hover_text(format!("{key}: {hint}")).changed() {
@@ -781,7 +920,11 @@ impl App {
             }
         });
         ui.add_space(6.0);
-        ui.weak("Everything else (and comments explaining each setting): tick 'edit app.env directly'.");
+        if adv {
+            ui.weak("Everything else (with comments explaining each setting): tick 'edit app.env directly'.");
+        } else {
+            ui.weak("More settings (Steam, downloads, Wine parts, limits...): switch on Advanced at the top.");
+        }
         self.env_text = t;
     }
 
@@ -792,8 +935,8 @@ impl App {
         if self.dlg.place {
             let mut open = true;
             let mut save = None;
-            egui::Window::new("Add a Docker machine").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
-                ui.label("Where should the Windows programs run? Docker always runs on Linux.");
+            egui::Window::new("Add a machine").open(&mut open).collapsible(false).default_width(460.0).show(ctx, |ui| {
+                ui.label("Where should the Windows programs run? Always a Linux machine: a server (your Proxmox LXC/VM, a NAS, a PC) over SSH, WSL on this Windows PC, or this Linux PC.");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut self.dlg.place_kind, 0, "Linux server (SSH)");
                     ui.radio_value(&mut self.dlg.place_kind, 1, "WSL on this PC");
@@ -875,7 +1018,10 @@ impl App {
             let mut open = true;
             let mut go = false;
             egui::Window::new("Set up server").open(&mut open).collapsible(false).show(ctx, |ui| {
-                ui.label("Installs Docker if missing, lets your user use it, turns on ntsync (now and at every boot).");
+                ui.label("How should apps run on this machine? You can have both and choose per app.");
+                ui.checkbox(&mut self.dlg.setup_docker, "Docker: installs Docker if missing and gives your user access");
+                ui.checkbox(&mut self.dlg.setup_native, "Native (no Docker): Wine 11 + tools straight on this Linux machine (your LXC/VM/bare metal); apps become system services. ~10 min");
+                ui.weak("Both turn on ntsync (fast Windows thread sync) when the kernel has it. TrueNAS: use Docker (its system can't take packages).");
                 ui.horizontal(|ui| {
                     ui.label("sudo password:");
                     ui.add(egui::TextEdit::singleline(&mut self.dlg.sudo_pw).password(true));
@@ -886,7 +1032,30 @@ impl App {
             if go {
                 let pw = std::mem::take(&mut self.dlg.sudo_pw);
                 self.dlg.host_setup = false;
-                self.run("set up server", move |c| c.host_setup(Some(pw)));
+                let (d, n) = (self.dlg.setup_docker, self.dlg.setup_native);
+                self.run("set up server", move |c| {
+                    if d {
+                        c.host_setup(Some(pw.clone()))?;
+                    }
+                    if n {
+                        c.native_setup(Some(pw))?;
+                    }
+                    Ok(())
+                });
+                self.last_refresh = Instant::now();
+                let tx = self.tx.clone();
+                let g = self.gen;
+                if let Some(c) = self.ctx() {
+                    // re-check the machine once the setup has had time to finish
+                    let busy = self.busy.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(3));
+                        while busy.load(Ordering::SeqCst) > 0 {
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                        let _ = tx.send(Msg::Health(g, c.health()));
+                    });
+                }
             } else if !open {
                 self.dlg.host_setup = false;
             }
@@ -903,9 +1072,9 @@ impl App {
                     ui.add(egui::TextEdit::singleline(&mut self.dlg.new_name).hint_text("lowercase, e.g. se-torch"));
                     ui.end_row();
                     ui.label("Template");
-                    egui::ComboBox::from_id_salt("tpl").selected_text(&self.dlg.new_template).width(300.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("tpl").selected_text(nice_template(&self.dlg.new_template)).width(300.0).show_ui(ui, |ui| {
                         for (n, t) in assets::TEMPLATES {
-                            ui.selectable_value(&mut self.dlg.new_template, n.to_string(), *n).on_hover_text(assets::template_desc(t));
+                            ui.selectable_value(&mut self.dlg.new_template, n.to_string(), nice_template(n)).on_hover_text(assets::template_desc(t));
                         }
                     });
                     ui.end_row();
@@ -916,7 +1085,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.radio_value(&mut self.dlg.new_kind, SrcKind::Exe, "an .exe on this computer (its whole folder is copied)");
                         ui.radio_value(&mut self.dlg.new_kind, SrcKind::Folder, "a folder on this computer");
-                        ui.radio_value(&mut self.dlg.new_kind, SrcKind::ServerFolder, "a folder already on the Docker machine");
+                        ui.radio_value(&mut self.dlg.new_kind, SrcKind::ServerFolder, "a folder already on the server");
                         ui.radio_value(&mut self.dlg.new_kind, SrcKind::Nothing, "nothing: the template downloads it (Steam / URL)");
                     });
                     ui.end_row();
@@ -935,6 +1104,13 @@ impl App {
                     }
                     ui.label("Ports");
                     ui.add(egui::TextEdit::singleline(&mut self.dlg.new_ports).hint_text("empty = template's; e.g. 27016/udp 8080"));
+                    ui.end_row();
+                    ui.label("Runs with");
+                    let (dok, nok) = self.health.as_ref().map(|h| (h.docker_ok(), h.native_ok)).unwrap_or((true, false));
+                    ui.vertical(|ui| {
+                        ui.radio_value(&mut self.dlg.new_runtime, "docker".to_string(), format!("Docker (isolated, easy to move){}", if dok { "" } else { "  - not set up here yet" }));
+                        ui.radio_value(&mut self.dlg.new_runtime, "native".to_string(), format!("Native: Wine straight on the machine, no Docker (Linux only){}", if nok { "" } else { "  - not set up here yet" }));
+                    });
                     ui.end_row();
                 });
                 if remote && matches!(self.dlg.new_kind, SrcKind::Exe | SrcKind::Folder) {
@@ -956,8 +1132,9 @@ impl App {
                     };
                     let tpl = self.dlg.new_template.clone();
                     let ports = self.dlg.new_ports.clone();
+                    let rt = self.dlg.new_runtime.clone();
                     let n = name.clone();
-                    self.run(&format!("create {name}"), move |c| c.new_app(&n, &tpl, src, Some(&ports)));
+                    self.run(&format!("create {name}"), move |c| c.new_app(&n, &tpl, src, Some(&ports), &rt));
                     self.sel = Some(name.clone());
                     self.env_for = None;
                     self.dlg.new_app = false;
@@ -1110,7 +1287,7 @@ impl App {
             egui::Window::new(format!("Restore {sel}")).open(&mut open).collapsible(false).show(ctx, |ui| {
                 ui.label("The current copy is backed up first, then replaced.");
                 if self.dlg.backups.is_empty() {
-                    ui.weak("no backups of this app on the Docker machine");
+                    ui.weak("no backups of this app on the server");
                 }
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     for b in &self.dlg.backups {
@@ -1204,6 +1381,47 @@ impl App {
                 self.dlg.delete = false;
             }
         }
+    }
+}
+
+fn nice_template(n: &str) -> &str {
+    match n {
+        "generic" => "Any program (.exe)",
+        "space-engineers-torch" => "Space Engineers + Torch",
+        "space-engineers" => "Space Engineers (vanilla)",
+        "farming-simulator-25" => "Farming Simulator 25",
+        o => o,
+    }
+}
+
+/// open a terminal window running `winebox --on PLACE <args>` (console, shell)
+fn open_terminal(place: &str, args: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        // winebox-cli.exe (console build) sits next to winebox.exe
+        let cli = exe.with_file_name("winebox-cli.exe");
+        let prog = if cli.exists() { cli } else { exe };
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "start", "winebox"]).arg(prog).args(["--on", place]).args(args);
+        c.spawn().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd: Vec<String> = vec![exe.display().to_string(), "--on".into(), place.into()];
+        cmd.extend(args.iter().map(|s| s.to_string()));
+        for (term, flag) in [("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("ptyxis", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"), ("kitty", ""), ("alacritty", "-e"), ("foot", ""), ("xterm", "-e")] {
+            let mut c = std::process::Command::new(term);
+            if !flag.is_empty() {
+                c.arg(flag);
+            }
+            c.args(&cmd).env_remove("WINEBOX_GUI");
+            if c.spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(format!("no terminal program found. Run this in a terminal: {}", cmd.join(" ")))
     }
 }
 

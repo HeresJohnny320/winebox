@@ -7,13 +7,16 @@ built-in scenario. Runs as PRESTART_CMD. Never touches an instance that already 
   ONLINE_MODE  PUBLIC / FRIENDS / PRIVATE (default PUBLIC);  MAX_PLAYERS (default 8)
 """
 import os, re, sys
-inst = os.environ.get("SE_INSTANCE", "/data/app/Instance")
+DATA = os.environ.get("DATA", "/data")
+def dpath(p):  # settings are written for Docker (/data/...); natively the data folder is elsewhere
+    return DATA + p[5:] if p == "/data" or p.startswith("/data/") else p
+inst = dpath(os.environ.get("SE_INSTANCE", "/data/app/Instance"))
 cfg = os.path.join(inst, "SpaceEngineers-Dedicated.cfg")
 saves = os.path.join(inst, "Saves")
 if os.path.isdir(saves) and any(os.path.isdir(os.path.join(saves, d)) for d in os.listdir(saves)):
     sys.exit(0)  # a world exists: leave everything alone
 world = os.environ.get("NEW_WORLD") or "Star System"
-src = os.path.join(os.environ.get("APP_DIR", "/data/app"), "Content", "CustomWorlds", world)
+src = os.path.join(dpath(os.environ.get("APP_DIR", "/data/app")), "Content", "CustomWorlds", world)
 if not os.path.isdir(src):
     have = sorted(os.listdir(os.path.dirname(src))) if os.path.isdir(os.path.dirname(src)) else []
     print(f"[winebox] NEW_WORLD '{world}' not found. Choose one of: {', '.join(have)}"); sys.exit(0)

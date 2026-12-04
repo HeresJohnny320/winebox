@@ -1,4 +1,4 @@
-//! Saved Docker machines ("places"): ~/.config/winebox/config.json (Windows: %APPDATA%\winebox\config.json)
+//! Saved server machines ("places"): ~/.config/winebox/config.json (Windows: %APPDATA%\winebox\config.json)
 
 use crate::target::Target;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,9 @@ pub struct Config {
     pub places: Vec<Place>,
     #[serde(default)]
     pub current: usize,
+    /// GUI: show every setting and tool
+    #[serde(default)]
+    pub advanced: bool,
 }
 
 pub fn path() -> PathBuf {

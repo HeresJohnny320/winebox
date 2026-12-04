@@ -1,0 +1,351 @@
+#!/bin/bash
+# wb: run + manage winebox apps on THIS Linux machine, no winebox app needed (it's just a remote control).
+# Native apps (WB_RUNTIME=native) run Wine straight on the machine (LXC, VM, bare metal) as a systemd
+# service, inside tmux so you can watch/type into their console. Docker apps work too (start/stop/logs).
+#   wb list                         all apps + state
+#   wb start|stop|restart NAME      stop = the program is closed so it saves first
+#   wb status NAME | wb logs NAME [lines] [-f]
+#   wb console NAME                 live console (tmux). Leave with Ctrl+B then D (the app keeps running)
+#   wb update NAME                  stop -> download updates (Steam / download URL) -> start
+#   wb new NAME [TEMPLATE]          new native app (templates: wb templates), then put files in data/app
+#   wb edit NAME                    edit app.env           wb shell NAME / wb winecfg NAME / wb winetricks NAME VERB
+#   wb setup-root USER | setup-user (one-time install; the winebox app's "Set up server -> Native" runs these)
+set -Eeuo pipefail
+BIN=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+RT=$(dirname "$BIN")            # <winebox>/runtime
+B=$(dirname "$RT")              # <winebox>
+NOVNC_VERSION=1.7.0 WEBSOCKIFY_VERSION=0.13.0 WINE_MONO_VERSION=11.3.0 WINETRICKS_VERSION=20260125
+export PATH="$BIN:$PATH"
+say() { printf '== %s\n' "$*"; }
+die() { echo "wb-native: $*" >&2; exit 1; }
+
+svc_mode() { # systemd-system (root) | systemd-user | plain
+  if ! command -v systemctl >/dev/null || [ ! -d /run/systemd/system ]; then echo plain
+  elif [ "$(id -u)" = 0 ]; then echo systemd-system
+  elif systemctl --user show-environment >/dev/null 2>&1; then echo systemd-user
+  else echo plain; fi
+}
+sc() { if [ "$(svc_mode)" = systemd-system ]; then systemctl "$@"; else systemctl --user "$@"; fi; }
+
+# ------------------------------------------------------------------ setup (root)
+setup_root() {
+  local user=${1:-root}
+  [ "$(id -u)" = 0 ] || die "setup-root must run as root"
+  . /etc/os-release
+  local like=" ${ID:-} ${ID_LIKE:-} "
+  say "installing Wine 11 + tools on ${PRETTY_NAME:-this system}"
+  case "$like" in
+    *" ubuntu "*|*" debian "*)
+      export DEBIAN_FRONTEND=noninteractive
+      dpkg --add-architecture i386
+      apt-get update -q
+      apt-get install -y -q --no-install-recommends ca-certificates curl wget gnupg
+      local dist=$ID code=${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}
+      [ -n "${UBUNTU_CODENAME:-}" ] && dist=ubuntu
+      install -d -m 0755 /etc/apt/keyrings
+      if [ -n "$code" ] && wget -qO /tmp/winehq.sources "https://dl.winehq.org/wine-builds/$dist/dists/$code/winehq-$code.sources"; then
+        wget -qO- https://dl.winehq.org/wine-builds/winehq.key | gpg --dearmor --yes -o /etc/apt/keyrings/winehq-archive.key
+        mv /tmp/winehq.sources /etc/apt/sources.list.d/winehq-$code.sources
+        apt-get update -q
+        apt-get install -y -q --install-recommends winehq-stable
+        [ "$dist $code" = "debian trixie" ] && echo "NOTE: WineHQ's Debian 13 build has no ntsync. Works, slower. Ubuntu 26.04 is the best base."
+      else
+        echo "WineHQ has no build for $dist $code: using the distro's wine (may be older than 11)"
+        apt-get install -y -q wine wine64 wine32:i386 || apt-get install -y -q wine
+      fi
+      apt-get install -y -q --no-install-recommends unzip p7zip-full cabextract xz-utils xvfb xauth x11vnc fluxbox \
+        xdotool python3 procps file jq lib32gcc-s1 winbind tmux
+      ;;
+    *" fedora "*|*" rhel "*|*" centos "*)
+      dnf install -y wine xorg-x11-server-Xvfb x11vnc fluxbox xdotool python3 curl wget unzip p7zip p7zip-plugins \
+        cabextract xz procps-ng file jq glibc.i686 libgcc.i686 libstdc++.i686 samba-winbind-clients tmux
+      ;;
+    *" arch "*)
+      grep -q '^\[multilib\]' /etc/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+      pacman -Sy --noconfirm --needed wine xorg-server-xvfb x11vnc fluxbox xdotool python curl wget unzip p7zip \
+        cabextract xz procps-ng file jq lib32-gcc-libs samba tmux
+      ;;
+    *) die "don't know how to install Wine on '${PRETTY_NAME:-unknown}' (Ubuntu/Debian/Fedora/Arch supported). Use Docker mode there." ;;
+  esac
+  echo "wine: $(wine --version 2>/dev/null || echo '?')"
+
+  say "ntsync (fast Windows thread sync)"
+  modprobe ntsync 2>/dev/null || true
+  [ -e /dev/ntsync ] && { echo ntsync > /etc/modules-load.d/ntsync.conf 2>/dev/null || true; }
+  echo 'KERNEL=="ntsync", MODE="0666"' > /etc/udev/rules.d/60-ntsync.rules 2>/dev/null || true
+  [ -e /dev/ntsync ] && chmod 666 /dev/ntsync 2>/dev/null || true
+  if [ -e /dev/ntsync ]; then echo "on"
+  elif systemd-detect-virt -cq 2>/dev/null; then
+    echo "not inside this container. On the Proxmox HOST (kernel 6.14+): 'modprobe ntsync' + add to the LXC's config:"
+    echo "    lxc.cgroup2.devices.allow: c 10:* rwm"
+    echo "    lxc.mount.entry: /dev/ntsync dev/ntsync none bind,optional,create=file"
+    echo "  (works without it, just slower)"
+  else echo "kernel $(uname -r) has none (needs 6.14+). Works without it, a bit slower."; fi
+
+  if [ "$user" != root ] && command -v loginctl >/dev/null; then
+    loginctl enable-linger "$user" 2>/dev/null && echo "apps of $user keep running without anyone logged in, and start at boot"
+  fi
+}
+
+# ------------------------------------------------------------------ setup (user)
+setup_user() {
+  command -v wine >/dev/null || die "Wine isn't installed yet (run the root part of native setup)"
+  mkdir -p "$RT/steamcmd-dist" "$RT/novnc/utils/websockify"
+  say "noVNC (app screens in the browser)"
+  if [ ! -f "$RT/novnc/vnc.html" ]; then
+    wget -qO- "https://github.com/novnc/noVNC/archive/refs/tags/v${NOVNC_VERSION}.tar.gz" | tar -xz --strip-components=1 -C "$RT/novnc"
+    wget -qO- "https://github.com/novnc/websockify/archive/refs/tags/v${WEBSOCKIFY_VERSION}.tar.gz" | tar -xz --strip-components=1 -C "$RT/novnc/utils/websockify"
+    printf '<!DOCTYPE html><meta http-equiv="refresh" content="0;url=vnc.html?autoconnect=true&resize=scale">\n' > "$RT/novnc/index.html"
+  fi
+  say "winetricks + steamcmd"
+  [ -x "$BIN/winetricks" ] || { wget -qO "$BIN/winetricks" "https://raw.githubusercontent.com/Winetricks/winetricks/${WINETRICKS_VERSION}/src/winetricks"; chmod +x "$BIN/winetricks"; }
+  [ -f "$RT/steamcmd-dist/steamcmd_linux.tar.gz" ] || wget -qO "$RT/steamcmd-dist/steamcmd_linux.tar.gz" https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz
+  if [ ! -f "$RT/prefix-template/.winebox-verbs" ]; then
+    say "building the Wine prefix template (.NET via wine-mono, VC++ 2022, fonts; ~5 min)"
+    rm -rf "$RT/prefix-template"; local tmp; tmp=$(mktemp -d)
+    export WINEPREFIX="$RT/prefix-template" WINEARCH=win64 WINEDEBUG=-all WINEUSERNAME=wine DISPLAY=:93
+    Xvfb :93 -screen 0 1024x768x24 -nolisten tcp >/dev/null 2>&1 & local xp=$!
+    sleep 1
+    wget -q "https://dl.winehq.org/wine/wine-mono/${WINE_MONO_VERSION}/wine-mono-${WINE_MONO_VERSION}-x86.msi" -O "$tmp/mono.msi"
+    WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init; wineserver --wait
+    wine msiexec /i "$tmp/mono.msi" /qn; wineserver --wait
+    winetricks -q --unattended corefonts vcrun2022; wineserver --wait
+    for f in 'Microsoft Sans Serif' 'Segoe UI' 'MS Shell Dlg' 'MS Shell Dlg 2' 'MS Sans Serif'; do
+      wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes' /v "$f" /t REG_SZ /d Arial /f >/dev/null 2>&1
+    done
+    wineserver --wait; kill "$xp" 2>/dev/null || true; rm -rf "$tmp" "$HOME/.cache/winetricks"
+    printf 'corefonts\nvcrun2022\n' > "$RT/prefix-template/.winebox-verbs"
+  fi
+  mkdir -p "$HOME/.local/bin"; ln -sfn "$BIN/wb-native" "$HOME/.local/bin/wb"
+  echo "server command: wb  (wb list, wb start NAME, wb console NAME ...; log in again if 'wb' isn't found)"
+  date > "$RT/.native-ok"
+  say "native runtime ready ($(wine --version), services: $(svc_mode))"
+}
+
+# ------------------------------------------------------------------ apps
+app_dir() { local d="$B/apps/$1"; [ -f "$d/app.env" ] || die "no app '$1'"; echo "$d"; }
+
+load_env() { # app.env -> environment, same rules as Docker's env_file (no shell evaluation)
+  local line k v
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    [[ -z $line || $line == \#* || $line != *=* ]] && continue
+    k=${line%%=*}; v=${line#*=}; k=${k%%[[:space:]]*}
+    [[ $k =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    if [[ ${#v} -ge 2 && ( ( $v == \"*\" ) || ( $v == \'*\' ) ) ]]; then v=${v:1:${#v}-2}; fi
+    export "$k=$v"
+  done < "$1"
+}
+
+app_env() { # NAME -> exports everything wb-run.sh needs for a native run
+  local d; d=$(app_dir "$1")
+  load_env "$d/app.env"
+  local vp=${WB_VNC_PORT:-6080}
+  export DATA="$d/data" WB_RT="$RT" WB_HOME="$HOME" WB_STATE="$d/.state"
+  export WB_DISPLAY=":$((100 + vp % 1000))" VNC_LISTEN="${WB_VNC_BIND:-127.0.0.1}:$vp" VNC_RFB=$((vp + 10000)) NOVNC_DIR="$RT/novnc"
+  mkdir -p "$DATA"
+}
+
+unit_name() { echo "winebox-$1.service"; }
+rt_of() { local r; r=$(sed -n 's/^[[:space:]]*WB_RUNTIME=[[:space:]]*//p' "$(app_dir "$1")/app.env" | tail -1); echo "${r:-docker}"; }
+dk() { # docker compose for Docker apps (compose.yml is written by the winebox app)
+  local d; d=$(app_dir "$1"); shift
+  command -v docker >/dev/null || die "Docker isn't installed here (this app is set to Docker)"
+  [ -f "$d/compose.yml" ] || die "open this app once in winebox (or 'winebox apply') to create its compose.yml"
+  ( cd "$d"; F=compose.yml; [ -e /dev/ntsync ] && F=compose.yml:compose.ntsync.yml
+    U=$(stat -c %u .); G=$(stat -c %g .); [ "$U" = 0 ] && { U=1000; G=1000; }
+    printf 'COMPOSE_FILE=%s\nPUID=%s\nPGID=%s\n' "$F" "$U" "$G" > .env; docker compose "$@" )
+}
+tsock() { echo "wb-$1"; }
+
+write_unit() {
+  local n=$1 d; d=$(app_dir "$n")
+  ( load_env "$d/app.env"
+    local st=${STOP_TIMEOUT:-100} nc; nc=$(echo ${STOP_CLOSE_EXES:-} | wc -w)
+    local stop=$(( st * (1 + nc) + 30 ))
+    local dir; if [ "$(svc_mode)" = systemd-system ]; then dir=/etc/systemd/system; else dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; fi
+    mkdir -p "$dir"
+    {
+      echo "# generated by winebox (native runtime) - edit the app's app.env instead"
+      echo "[Unit]"; echo "Description=winebox app $n"; echo "After=network-online.target"; echo "Wants=network-online.target"
+      echo "[Service]"; echo "Type=simple"
+      echo "ExecStart=/bin/bash $BIN/wb-native run $n"
+      echo "WorkingDirectory=$d"
+      # only wb-run.sh gets SIGTERM: it closes the program gracefully (save) and waits
+      echo "KillMode=mixed"; echo "KillSignal=SIGTERM"; echo "TimeoutStopSec=$stop"
+      echo "Restart=on-failure"; echo "RestartSec=10"
+      echo "StandardOutput=append:$d/winebox.log"; echo "StandardError=append:$d/winebox.log"
+      [ -n "${WB_CPUS:-}" ] && echo "CPUQuota=$(awk "BEGIN{print ${WB_CPUS}*100}")%"
+      [ -n "${WB_MEMORY:-}" ] && echo "MemoryMax=$(echo "$WB_MEMORY" | tr 'gmk' 'GMK')"
+      echo "[Install]"; [ "$(svc_mode)" = systemd-system ] && echo "WantedBy=multi-user.target" || echo "WantedBy=default.target"
+    } > "$dir/$(unit_name "$n")"
+  )
+  sc daemon-reload
+}
+
+rotate_log() { local f="$1/winebox.log"; [ -f "$f" ] && [ "$(stat -c %s "$f")" -gt 20000000 ] && mv -f "$f" "$f.1"; true; }
+
+plain_pid() { local f="$(app_dir "$1")/.pid"; [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && cat "$f"; }
+
+cmd_start() {
+  local n=$1 d; d=$(app_dir "$n")
+  if [ "$(rt_of "$n")" != native ]; then dk "$n" up -d --remove-orphans; return; fi
+  [ -f "$RT/.native-ok" ] || die "native runtime not set up here (winebox: Set up server -> Native)"
+  rotate_log "$d"
+  ( load_env "$d/app.env"
+    for p in ${WB_PORTS:-}; do case "$p" in *:*) echo "NOTE: native apps can't remap ports ($p): the program uses its own port directly" ;; esac; done )
+  case "$(svc_mode)" in
+    plain)
+      [ -n "$(plain_pid "$n")" ] && { echo "$n is already running"; return; }
+      setsid nohup /bin/bash "$BIN/wb-native" run "$n" >> "$d/winebox.log" 2>&1 < /dev/null &
+      echo $! > "$d/.pid"
+      echo "started $n (no systemd here: it won't come back by itself after a reboot)" ;;
+    *)
+      write_unit "$n"
+      sc enable --now "$(unit_name "$n")" >/dev/null 2>&1 || sc start "$(unit_name "$n")"
+      sc is-active -q "$(unit_name "$n")" && echo "started $n (service $(unit_name "$n"), starts at boot)" ;;
+  esac
+}
+
+cmd_stop() {
+  local n=$1 d; d=$(app_dir "$n")
+  if [ "$(rt_of "$n")" != native ]; then dk "$n" down; return; fi
+  case "$(svc_mode)" in
+    plain)
+      local p; p=$(plain_pid "$n" || true)
+      [ -z "$p" ] && { echo "$n is not running"; return; }
+      ( load_env "$d/app.env"; nc=$(echo ${STOP_CLOSE_EXES:-} | wc -w); echo $(( ${STOP_TIMEOUT:-100} * (1 + nc) + 30 )) ) > "$d/.stopwait"
+      kill -TERM "$p"; local w; w=$(cat "$d/.stopwait"); rm -f "$d/.stopwait"
+      for _ in $(seq "$w"); do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+      kill -0 "$p" 2>/dev/null && { kill -KILL -- "-$p" 2>/dev/null || kill -KILL "$p"; }
+      rm -f "$d/.pid"; echo "stopped $n" ;;
+    *)
+      sc disable --now "$(unit_name "$n")" >/dev/null 2>&1 || sc stop "$(unit_name "$n")" 2>/dev/null || true
+      echo "stopped $n" ;;
+  esac
+}
+
+cmd_status() { # one line: running|stopped|failed  <phase>
+  local n=$1 d s; d=$(app_dir "$n")
+  if [ "$(rt_of "$n")" != native ]; then
+    case "$(docker inspect -f '{{.State.Status}}' "wb-$n" 2>/dev/null)" in
+      running) echo "running $(docker exec "wb-$n" cat /tmp/winebox-state 2>/dev/null)" ;; restarting) echo restarting ;; *) echo stopped ;; esac
+    return
+  fi
+  case "$(svc_mode)" in
+    plain) [ -n "$(plain_pid "$n")" ] && s=running || s=stopped ;;
+    *) case "$(sc is-active "$(unit_name "$n")" 2>/dev/null)" in
+         active|deactivating) s=running ;; activating) s=restarting ;; failed) s=failed ;; *) s=stopped ;; esac ;;
+  esac
+  local ph=; [ "$s" = running ] && ph=$(cat "$d/.state" 2>/dev/null || true)
+  echo "$s $ph"
+}
+
+# the service runs this: app inside a tmux session (console you can attach to), we wait + forward stop
+run_tmux() {
+  local n=$1 d s; d=$(app_dir "$n"); s=$(tsock "$n")
+  tmux -L "$s" kill-server 2>/dev/null || true
+  # Ctrl+C in the console must not kill the game (no save): disable it; stop with 'wb stop'
+  tmux -L "$s" new-session -d -s "$n" -x 200 -y 50 \
+    "stty intr undef 2>/dev/null; sleep 0.3; WB_INNER=1 exec /bin/bash '$BIN/wb-native' run '$n'"
+  tmux -L "$s" set-option -t "$n" history-limit 20000 >/dev/null
+  tmux -L "$s" pipe-pane -o -t "$n" "cat >> '$d/winebox.log'"
+  echo "[winebox] running in tmux: wb console $n   (or: tmux -L $s attach)"
+  rm -f "$d/.state.pid"
+  # stop: SIGTERM to wb-run.sh itself (it closes the program so it saves), then wait for the session to end
+  trap 'kill -TERM "$(cat "$d/.state.pid" 2>/dev/null)" 2>/dev/null || tmux -L "$s" kill-server; while tmux -L "$s" has-session -t "$n" 2>/dev/null; do sleep 1; done; exit 0' TERM INT
+  while tmux -L "$s" has-session -t "$n" 2>/dev/null; do sleep 2 & wait $!; done
+  local rc; rc=$(cat "$d/.exitcode" 2>/dev/null || echo 0); rm -f "$d/.exitcode"
+  exit "$rc"
+}
+
+cmd_run() {
+  local n=$1; shift
+  if [ $# = 0 ] && [ -z "${WB_INNER:-}" ] && command -v tmux >/dev/null && [ "$(sed -n 's/^WB_TMUX=//p' "$(app_dir "$n")/app.env" | tail -1)" != 0 ]; then
+    run_tmux "$n"
+  fi
+  app_env "$n"
+  # pass the exit code (75 = restart for an update) back out through tmux
+  [ -n "${WB_INNER:-}" ] && trap 'echo $? > "$(dirname "$DATA")/.exitcode"' EXIT
+  echo "[winebox] native runtime: $(wine --version 2>/dev/null), display $WB_DISPLAY, screen port ${VNC_LISTEN}"
+  if [ "${WB_SIDECAR:-0}" = 1 ] && [ $# = 0 ]; then
+    if command -v node >/dev/null || command -v npm >/dev/null; then
+      ( cd "$(dirname "$DATA")/sidecar" && DATA_DIR="$DATA" NODE_ENV=production exec sh -c "${WB_SIDECAR_CMD:-node index.js}" ) &
+      echo "[winebox] helper (sidecar) started, pid $!"
+    else echo "[winebox] WB_SIDECAR=1 but Node.js isn't installed on this machine: helper not started"; fi
+  fi
+  if [ "${WB_MODE:-}" = setup ] && [ $# = 0 ]; then set -- setup; fi
+  if [ $# = 0 ]; then
+    if [ -n "${WB_INNER:-}" ]; then "$BIN/wb-run.sh" run; else exec "$BIN/wb-run.sh" run; fi
+  else exec "$BIN/wb-run.sh" "$@"; fi
+}
+
+cmd_list() {
+  local d n
+  printf '%-20s %-7s %s\n' APP RUNS STATE
+  for d in "$B"/apps/*/; do
+    [ -f "$d/app.env" ] || continue; n=$(basename "$d")
+    printf '%-20s %-7s %s\n' "$n" "$(rt_of "$n")" "$(cmd_status "$n" 2>/dev/null || echo '?')"
+  done
+}
+
+cmd_new() {
+  local n=$1 t=${2:-generic} d="$B/apps/$1"
+  [[ $n =~ ^[a-z0-9][a-z0-9_-]{0,39}$ ]] || die "name: lowercase letters, digits, - and _"
+  [ -e "$d" ] && die "app $n already exists"
+  [ -f "$RT/templates/$t.env" ] || die "no template $t (wb templates)"
+  local port=6080; while grep -qsx "WB_VNC_PORT=$port" "$B"/apps/*/app.env; do port=$((port + 1)); done
+  mkdir -p "$d/data/app"
+  sed -e "s/^WB_RUNTIME=.*/WB_RUNTIME=native/" -e "s/^WB_VNC_PORT=.*/WB_VNC_PORT=$port/" \
+      -e "s/^#\? *VNC_PASSWORD=.*/VNC_PASSWORD=$(tr -dc 'a-km-zA-HJ-NP-Z2-9' </dev/urandom | head -c 8)/" "$RT/templates/$t.env" > "$d/app.env"
+  echo "created $d (native, screen port $port). Put the program in $d/data/app, check app.env (wb edit $n), then: wb start $n"
+}
+
+cmd_console() {
+  local n=$1
+  if [ "$(rt_of "$n")" != native ]; then echo "Docker app: showing its live log (Ctrl+C to leave)"; exec docker logs -f --tail 100 "wb-$n"; fi
+  tmux -L "$(tsock "$n")" has-session -t "$n" 2>/dev/null || die "$n isn't running (in tmux)"
+  echo "console of $n: leave with Ctrl+B then D (it keeps running). Stop it with: wb stop $n"; sleep 1
+  exec tmux -L "$(tsock "$n")" attach -t "$n"
+}
+
+cmd_update() {
+  local n=$1 was=0
+  [ "$(cmd_status "$n" | cut -d' ' -f1)" = running ] && was=1
+  [ $was = 1 ] && cmd_stop "$n"
+  if [ "$(rt_of "$n")" = native ]; then WB_INNER=1 /bin/bash "$BIN/wb-native" run "$n" update
+  else dk "$n" run --rm -T app update; fi
+  [ $was = 1 ] && cmd_start "$n"; true
+}
+
+cmd_logs() {
+  local n=$1 lines=${2:-200} f; f="$(app_dir "$n")/winebox.log"
+  [ -f "$f" ] || { echo "(no log yet)"; return; }
+  if [ "${3:-}" = -f ]; then exec tail -n "$lines" -F "$f"; else tail -n "$lines" "$f"; fi
+}
+
+c=${1:-}; shift || true
+case "$c" in
+  setup-root) setup_root "$@" ;;
+  setup-user) setup_user ;;
+  start) cmd_start "$1" ;;
+  stop) cmd_stop "$1" ;;
+  restart) cmd_stop "$1"; cmd_start "$1" ;;
+  list|ls) cmd_list ;;
+  new) cmd_new "$@" ;;
+  templates) ls "$RT/templates" 2>/dev/null | sed 's/\.env$//' ;;
+  console) cmd_console "$1" ;;
+  update) cmd_update "$1" ;;
+  edit) exec "${EDITOR:-nano}" "$(app_dir "$1")/app.env" ;;
+  shell|winecfg|winetricks|regedit) t=$c; n=$1; shift; WB_INNER=1 exec /bin/bash "$BIN/wb-native" run "$n" "$t" "$@" ;;
+  remove) # stop + forget the service (app deleted)
+    cmd_stop "$1" >/dev/null 2>&1 || true
+    rm -f "/etc/systemd/system/$(unit_name "$1")" "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$(unit_name "$1")" 2>/dev/null || true
+    [ "$(svc_mode)" != plain ] && sc daemon-reload 2>/dev/null || true ;;
+  status) cmd_status "$1" ;;
+  run) cmd_run "$@" ;;
+  logs) cmd_logs "$@" ;;
+  mode) svc_mode ;;
+  ""|help|-h|--help) sed -n 2,13p "$0" | sed 's/^# \?//' ;;
+  *) echo "unknown command '$c'"; sed -n 2,13p "$0" | sed 's/^# \?//'; exit 1 ;;
+esac

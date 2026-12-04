@@ -41,6 +41,14 @@ as_owner() { if [ "$(id -u)" = "$OUID" ]; then "$@"; else sudo -u "$OWNER" "$@";
 DIR=${DIR:-$OWNER_HOME/winebox}
 as_owner mkdir -p "$DIR"; DIR=$(cd "$DIR" && pwd)
 
+rt_of() { local r; r=$(sed -n 's/^[[:space:]]*WB_RUNTIME=[[:space:]]*//p' "$1/app.env" 2>/dev/null | tail -1); echo "${r:-docker}"; }
+NEED_DOCKER=0 NEED_NATIVE=0
+for a in "$SRC"/apps/*/ "$DIR"/apps/*/; do [ -f "$a/app.env" ] || continue; [ "$(rt_of "$a")" = native ] && NEED_NATIVE=1 || NEED_DOCKER=1; done
+[ "$BUILD" = 1 ] && NEED_DOCKER=1
+native() { bash "$DIR/runtime/bin/wb-native" "$@"; }
+
+if [ "$NEED_DOCKER" = 0 ]; then say "Docker: not needed (only native apps)"
+else
 say "checking Docker"
 if ! command -v docker >/dev/null; then
   echo "Docker is not installed. In the winebox app use 'Set up server', or run:"
@@ -52,6 +60,7 @@ if ! docker info >/dev/null 2>&1; then
 fi
 docker compose version >/dev/null 2>&1 || { echo "Docker Compose plugin missing (package docker-compose-plugin)"; exit 1; }
 echo "ok: docker $(docker version --format '{{.Server.Version}}'), compose $(docker compose version --short)"
+fi
 
 say "ntsync (fast Windows thread sync, kernel 6.14+)"
 if [ "$SYSTEM" = 1 ] && [ ! -e /dev/ntsync ]; then $SUDO modprobe ntsync 2>/dev/null || true; fi
@@ -69,6 +78,11 @@ for d in image templates; do
   [ -d "$SRC/$d" ] || continue
   as_owner rm -rf "$DIR/$d.new"; as_owner cp -r "$SRC/$d" "$DIR/$d.new"; as_owner rm -rf "$DIR/$d"; as_owner mv "$DIR/$d.new" "$DIR/$d"
 done
+if [ -d "$SRC/runtime/bin" ]; then as_owner mkdir -p "$DIR/runtime/bin"; as_owner cp -f "$SRC"/runtime/bin/* "$DIR/runtime/bin/"; fi
+if [ "$NEED_NATIVE" = 1 ] && [ ! -f "$DIR/runtime/.native-ok" ]; then
+  echo "NOTE: native apps need the native runtime set up once on this machine: in winebox 'Set up server' -> Native"
+  echo "      (or: sudo bash $DIR/runtime/bin/wb-native setup-root $OWNER && bash $DIR/runtime/bin/wb-native setup-user)"
+fi
 if [ -x "$SRC/bin/winebox" ]; then
   as_owner mkdir -p "$DIR/bin" "$OWNER_HOME/.local/bin"
   as_owner cp -f "$SRC/bin/winebox" "$DIR/bin/winebox"
@@ -84,7 +98,7 @@ for src in "$SRC"/apps/*/; do
   if [ ! -d "$dst" ]; then
     as_owner cp -a "$src" "$dst"; echo "added:    $a (new on this server)"
   elif in_list "$a" "${REPLACE[@]+"${REPLACE[@]}"}"; then
-    (cd "$dst" && docker compose down 2>/dev/null) || true
+    if [ "$(rt_of "$dst")" = native ]; then native stop "$a" 2>/dev/null || true; else (cd "$dst" && docker compose down 2>/dev/null) || true; fi
     bk="$DIR/backups/$a-$(date +%Y%m%d-%H%M%S).tar.gz"
     echo "backing up this server's copy of $a -> $bk"
     # the app's files all belong to its owner (winebox fixes that on every start), so no sudo needed
@@ -101,6 +115,7 @@ for src in "$SRC"/apps/*/; do
   fi
 done
 
+if [ "$NEED_DOCKER" = 1 ]; then
 say "base image"
 if [ "$BUILD" = 1 ]; then
   docker build -t winebox:latest "$DIR/image"
@@ -113,12 +128,14 @@ else
   echo "no image in the bundle, building it here (~10 min)..."
   docker build -t winebox:latest "$DIR/image"
 fi
+fi
 
 say "apps"
 APPS=()
 for d in "$DIR"/apps/*/; do [ -f "$d/app.env" ] && APPS+=("$(basename "$d")"); done
 [ ${#APPS[@]} = 0 ] && { echo "no apps yet"; START=no; }
 for a in "${APPS[@]+"${APPS[@]}"}"; do
+  if [ "$(rt_of "$DIR/apps/$a")" = native ]; then echo "$a: native"; continue; fi
   [ -x "$DIR/apps/$a/install.sh" ] && (cd "$DIR/apps/$a" && ./install.sh --no-start | grep 'runs as' | sed "s/^/$a: /") || true
 done
 if [ "$START" = ask ]; then
@@ -126,9 +143,14 @@ if [ "$START" = ask ]; then
   else START=no; fi
 fi
 if [ "$START" = yes ]; then
-  for a in "${APPS[@]}"; do say "starting $a"; (cd "$DIR/apps/$a" && docker compose up -d); done
+  for a in "${APPS[@]}"; do
+    say "starting $a"
+    if [ "$(rt_of "$DIR/apps/$a")" = native ]; then
+      if [ -f "$DIR/runtime/.native-ok" ]; then native start "$a"; else echo "skipped: native runtime not set up here"; fi
+    else (cd "$DIR/apps/$a" && docker compose up -d); fi
+  done
 fi
-docker image prune -f >/dev/null 2>&1 || true
+[ "$NEED_DOCKER" = 1 ] && { docker image prune -f >/dev/null 2>&1 || true; }
 
 say "done"
 echo "  apps + saves:  $DIR/apps/<app>/data   (normal folders owned by $OWNER)"

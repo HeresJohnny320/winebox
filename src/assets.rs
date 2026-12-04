@@ -15,6 +15,13 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("farming-simulator-25", include_str!("../assets/templates/farming-simulator-25.env")),
 ];
 
+/// native runtime (no Docker): installed into <winebox>/runtime/bin on the machine
+pub const NATIVE_FILES: &[(&str, &str)] = &[
+    ("wb-native", include_str!("../assets/native/wb-native")),
+    ("wb-run.sh", include_str!("../assets/image/wb-run.sh")),
+    ("wb-se-newworld", include_str!("../assets/image/wb-se-newworld")),
+];
+
 pub const LOAD_SH: &str = include_str!("../assets/load.sh");
 pub const INSTALL_SH: &str = include_str!("../assets/install.sh");
 pub const README: &str = include_str!("../README.md");

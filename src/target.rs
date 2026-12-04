@@ -1,5 +1,5 @@
 //! Where Docker runs: this Linux PC, a Linux server over SSH, or WSL on Windows.
-//! Everything winebox does on the Docker machine is a bash script run through one of these.
+//! Everything winebox does on the server is a bash script run through one of these.
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,10 @@ impl Target {
             c.args(["-o", "BatchMode=yes"]);
         }
         c.args(["-o", "ServerAliveInterval=30", "-o", "StrictHostKeyChecking=accept-new"]);
+        let key = crate::sshkey::key_path();
+        if key.exists() {
+            c.arg("-i").arg(key); // plus whatever the user's own ssh config/agent offers
+        }
         if let Some(p) = port {
             c.args(["-p", &p.to_string()]);
         }
@@ -73,7 +77,7 @@ impl Target {
         c
     }
 
-    /// Build the process that runs `script` with bash on the Docker machine.
+    /// Build the process that runs `script` with bash on the server.
     pub fn command(&self, script: &str, tty: bool) -> Command {
         // the script travels base64-encoded: survives ssh, cmd.exe and wsl.exe quoting untouched
         let wrapped = format!("eval \"$(echo {} | base64 -d)\"", b64(script));
@@ -276,14 +280,30 @@ pub fn strip_ansi(s: &str) -> String {
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
         if c == '\x1b' {
-            if it.peek() == Some(&'[') {
-                it.next();
-                for d in it.by_ref() {
-                    if d.is_ascii_alphabetic() {
-                        break;
+            match it.peek() {
+                Some('[') => {
+                    it.next();
+                    for d in it.by_ref() {
+                        if d.is_ascii_alphabetic() || d == '~' {
+                            break;
+                        }
                     }
                 }
+                // OSC (window title etc.): up to BEL or ESC backslash
+                Some(']') => {
+                    it.next();
+                    while let Some(d) = it.next() {
+                        if d == '\x07' || (d == '\x1b' && it.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
             }
+        } else if c == '\r' {
         } else {
             o.push(c);
         }

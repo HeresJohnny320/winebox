@@ -184,7 +184,7 @@ impl T {
 
     fn next_place(&mut self) {
         if self.cfg.places.len() < 2 {
-            self.say("only one Docker machine saved (add more: winebox place-add NAME user@host, or in the window)");
+            self.say("only one machine saved (add more: winebox place-add NAME user@host, or in the window)");
             return;
         }
         self.cfg.current = (self.cfg.current + 1) % self.cfg.places.len();
@@ -282,7 +282,7 @@ impl T {
                     self.say(&format!("✖ no template '{v}'"));
                     return;
                 }
-                self.mode = Mode::Input { prompt: "program: path of an .exe or folder on THIS computer, server:/path for one on the Docker machine, or empty (template downloads it):".into(), buf: String::new(), then: InputNext::NewExe(name, v) };
+                self.mode = Mode::Input { prompt: "program: path of an .exe or folder on THIS computer, server:/path for one on the server, or empty (template downloads it):".into(), buf: String::new(), then: InputNext::NewExe(name, v) };
             }
             InputNext::NewExe(name, tpl) => {
                 let src = if v.is_empty() {
@@ -295,7 +295,8 @@ impl T {
                     Source::LocalExe(v.into())
                 };
                 let n = name.clone();
-                self.run(&format!("create {name}"), move |c| c.new_app(&n, &tpl, src, None));
+                let rt = self.health.as_ref().map(|h| h.default_runtime()).unwrap_or("docker");
+                self.run(&format!("create {name} ({rt})"), move |c| c.new_app(&n, &tpl, src, None, rt));
             }
             InputNext::Winetricks(name) => {
                 if !v.is_empty() {
@@ -351,6 +352,17 @@ impl T {
                     KeyCode::Char('x') => self.run(&format!("stop {n}"), move |c| c.down(&n2)),
                     KeyCode::Char('r') => self.run(&format!("restart {n}"), move |c| c.restart(&n2)),
                     KeyCode::Char('b') => self.run(&format!("backup {n}"), move |c| c.backup(&n2, false).map(|_| ())),
+                    KeyCode::Char('u') => self.run(&format!("update {n}"), move |c| c.update_now(&n2)),
+                    KeyCode::Char('U') => self.run(&format!("check update {n}"), move |c| c.check_update(&n2)),
+                    KeyCode::Char('c') => {
+                        self.stop_follow();
+                        ratatui::restore();
+                        let r = self.ctx.console(&n);
+                        *term = ratatui::init();
+                        if let Err(e) = r {
+                            self.say(&format!("console: {e}"));
+                        }
+                    }
                     KeyCode::Char('l') => {
                         if self.following.as_deref() == Some(n.as_str()) {
                             self.stop_follow()
@@ -436,7 +448,7 @@ impl T {
             Some(a) => {
                 let g = |k: &str| envfile::get(&a.env, k).unwrap_or_default();
                 vec![
-                    Line::from(vec![Span::styled(a.name.clone(), Style::default().add_modifier(Modifier::BOLD)), Span::raw(format!("   {}", a.status))]),
+                    Line::from(vec![Span::styled(a.name.clone(), Style::default().add_modifier(Modifier::BOLD)), Span::raw(format!("   [{}]  {}", a.runtime(), a.status))]),
                     Line::from(format!("program: {}  {}", g("EXE"), g("ARGS"))),
                     Line::from(format!("ports:   {}", g("WB_PORTS"))),
                     Line::from(format!("files:   {}{}", if g("STEAM_APP").is_empty() { String::new() } else { format!("steam {} ", g("STEAM_APP")) }, g("DOWNLOAD_URL"))),
@@ -468,7 +480,7 @@ impl T {
         let bar = match &self.mode {
             Mode::Input { prompt, buf, .. } => Line::from(vec![Span::styled(format!(" {prompt} "), Style::default().fg(Color::Yellow)), Span::raw(format!("{buf}█"))]),
             Mode::Confirm { prompt, .. } => Line::from(Span::styled(format!(" {prompt}"), Style::default().fg(Color::Red))),
-            _ => Line::from(Span::styled(" s start  x stop  r restart  l logs  v screen  S setup mode  e edit  = set  b backup  w winetricks  t shell  n new  d delete  p place  ? help  q quit", Style::default().fg(Color::DarkGray))),
+            _ => Line::from(Span::styled(" s start  x stop  r restart  l logs  c console  v screen  u update  e edit  b backup  n new  d delete  p machine  ? help (more)  q quit", Style::default().fg(Color::DarkGray))),
         };
         f.render_widget(Paragraph::new(bar), rows[2]);
 
@@ -476,13 +488,16 @@ impl T {
             let a = f.area();
             let r = ratatui::layout::Rect { x: a.width / 8, y: a.height / 8, width: a.width * 3 / 4, height: a.height * 3 / 4 };
             let txt = "↑/↓ pick an app       Enter/s start      x stop (lets it save)    r restart\n\
-                l follow its log       v open its screen in the browser (needs VNC=1)\n\
+                l follow its log       c live console (native: tmux, leave with Ctrl+B then D)\n\
+                v open its screen in the browser (needs VNC=1)\n\
+                u update now (stop, saves, download newest, start)    U only check for an update\n\
                 S setup mode on/off (screen without the program: installers, first config)\n\
                 e edit app.env in your editor     = set one KEY=value\n\
-                b backup (into backups/ on the Docker machine)\n\
+                b backup (into backups/ on the server)\n\
                 w winetricks (extra Windows parts)    t shell inside the app\n\
                 n new app (name, template, .exe/folder)    d delete (keeps a backup)\n\
-                p next saved Docker machine    R re-check machine    B rebuild image\n\
+                p next saved machine    R re-check machine    B rebuild Docker image\n\
+                = WB_RUNTIME=native / docker switches how an app runs (stop it first)\n\
                 PgUp/PgDn scroll output    q quit\n\n\
                 Packing, loading bundles, copying to another machine, Steam login:\n\
                 use the window (winebox) or the commands (winebox --help).\n\n\

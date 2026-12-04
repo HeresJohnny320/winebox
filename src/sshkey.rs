@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 pub fn key_path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".ssh").join("id_ed25519")
+    // its own key: doesn't change how the user's other ssh logins behave
+    dirs::home_dir().unwrap_or_default().join(".ssh").join("winebox_ed25519")
 }
 
 pub fn ensure_key(sink: &Sink) -> Result<String, String> {

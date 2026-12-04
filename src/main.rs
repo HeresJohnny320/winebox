@@ -16,9 +16,9 @@ use core::{Ctx, LoadOpts, PackOpts, Source};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "winebox", version, about = "Run any Windows .exe / game server in Docker on Linux (Wine 11 + ntsync).\nNo command = the window (GUI). `winebox tui` = the terminal UI.")]
+#[command(name = "winebox", version, about = "Run any Windows .exe / game server on Linux with Wine 11 + ntsync: in Docker or native (LXC, VM, bare metal).\nNo command = the window (GUI). `winebox tui` = the terminal UI.")]
 struct Cli {
-    /// which Docker machine: a saved place name, user@host[:port] (SSH), wsl, or local
+    /// which server machine: a saved place name, user@host[:port] (SSH), wsl, or local
     #[arg(long, global = true)]
     on: Option<String>,
     /// winebox folder on that machine (default ~/winebox)
@@ -34,23 +34,42 @@ enum Cmd {
     Gui,
     /// terminal UI (works over SSH too)
     Tui,
-    /// saved Docker machines
+    /// saved server machines
     Places,
-    /// save a Docker machine: winebox place-add myserver user@1.2.3.4   (or wsl / local)
+    /// save a server machine: winebox place-add myserver user@1.2.3.4   (or wsl / local)
     PlaceAdd { name: String, target: String, #[arg(long)] base: Option<String> },
     /// make a saved place the default
     PlaceUse { name: String },
+    /// forget a saved machine (nothing on it is touched)
     PlaceRm { name: String },
     /// set up passwordless SSH to a server (asks the password once)
-    SshSetup { host: String, #[arg(long)] port: Option<u16> },
-    /// check Docker / ntsync / image on the Docker machine
+    SshSetup {
+        host: String,
+        #[arg(long)]
+        port: Option<u16>,
+        /// read the password from stdin instead of asking (scripts)
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// check Docker / ntsync / image on the server machine
     Doctor,
     /// install Docker, give your user access, turn on ntsync (asks for sudo password)
-    SetupHost,
+    SetupHost {
+        /// read the sudo password from stdin (scripts)
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// set up the NATIVE runtime (no Docker): Wine 11 + tools straight on that Linux machine (LXC, VM, bare metal)
+    SetupNative {
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// build (or rebuild) the winebox image
     Build { #[arg(long)] no_cache: bool },
+    /// list the app templates
     Templates,
     #[command(alias = "ls")]
+    /// all apps on the machine, how they run and their state
     List,
     /// create an app: winebox new se -t space-engineers-torch   |   winebox new tool --exe C:\path\tool.exe
     New {
@@ -63,21 +82,38 @@ enum Cmd {
         /// a folder on THIS computer, copied into the app
         #[arg(long)]
         folder: Option<PathBuf>,
-        /// a folder already on the Docker machine
+        /// a folder already on the server machine
         #[arg(long)]
         server_folder: Option<String>,
         /// ports, e.g. "27016/udp 8080"
         #[arg(long)]
         ports: Option<String>,
+        /// run it without Docker (Wine straight on the machine; needs setup-native once)
+        #[arg(long, conflicts_with = "docker")]
+        native: bool,
+        /// run it in Docker (default when Docker is available)
+        #[arg(long)]
+        docker: bool,
     },
     /// rewrite compose.yml from app.env
     Apply { name: String },
+    /// stop (saves) -> download updates (Steam / download URL) -> start again
+    Update { name: String },
+    /// just check: is there an update? (also shows the official latest version, if the app has a notice page)
+    CheckUpdate { name: String },
+    /// the app's live console (native apps: tmux; leave with Ctrl+B then D)
+    Console { name: String },
     #[command(alias = "start")]
+    /// start an app (alias: start)
     Up { name: String },
     #[command(alias = "stop")]
+    /// stop an app: the program is closed so it saves first (alias: stop)
     Down { name: String },
+    /// stop (saves) + start
     Restart { name: String },
+    /// is it running, what is it doing
     Status { name: String },
+    /// the app log (-f to follow)
     Logs { name: String, #[arg(short, long)] follow: bool, #[arg(long, default_value_t = 200)] tail: u32 },
     /// screen on, EXE not started (installers / first-time setup). --off to go back
     Setup { name: String, #[arg(long)] off: bool },
@@ -89,21 +125,25 @@ enum Cmd {
     Edit { name: String },
     /// open the app's screen in the browser
     Vnc { name: String },
+    /// a shell inside the app (Wine environment set up)
     Shell { name: String },
+    /// Wine settings window (needs the screen: VNC=1)
     Winecfg { name: String },
+    /// install Windows parts: winebox winetricks se dotnet48 vcrun2019
     Winetricks { name: String, verbs: Vec<String> },
     /// log steamcmd into your Steam account once (paid games)
     SteamLogin { name: String },
     /// copy a folder from this computer into the app (default into data/app)
     Upload { name: String, folder: PathBuf, #[arg(long, default_value = "data/app")] to: String },
-    /// backup (on the Docker machine, in backups/). --download DIR also copies it here
+    /// backup (on the server machine, in backups/). --download DIR also copies it here
     Backup { names: Vec<String>, #[arg(long)] small: bool, #[arg(long)] download: Option<PathBuf> },
+    /// list backups on the machine
     Backups,
-    /// put a backup back. FILE = backups/x.tar.gz on the Docker machine, or a local file with --upload
+    /// put a backup back. FILE = backups/x.tar.gz on the server machine, or a local file with --upload
     Restore { file: String, #[arg(long)] name: Option<String>, #[arg(long)] upload: bool },
     /// everything (apps + image + tool) in one .tar on THIS computer
     Pack { apps: Vec<String>, #[arg(long)] no_data: bool, #[arg(long)] no_image: bool, #[arg(short, long)] out: Option<PathBuf> },
-    /// load a bundle .tar from this computer onto the Docker machine
+    /// load a bundle .tar from this computer onto the server machine
     Load {
         file: PathBuf,
         #[arg(long)]
@@ -137,7 +177,7 @@ enum Cmd {
 pub fn place_for(cfg: &Config, on: Option<&str>, dir: Option<&str>) -> Result<Place, String> {
     let mut p = match on {
         Some(o) => cfg.find(o).cloned().unwrap_or(Place { name: o.to_string(), target: config::parse_target(o), base: config::default_base() }),
-        None => cfg.current().cloned().ok_or("no Docker machine set up yet: winebox place-add NAME user@server   (or use the GUI)")?,
+        None => cfg.current().cloned().ok_or("no server machine set up yet: winebox place-add NAME user@server   (or use the GUI)")?,
     };
     if let Some(d) = dir {
         p.base = d.to_string();
@@ -199,7 +239,16 @@ fn run_cli(c: Cmd, on: Option<&str>, dir: Option<&str>) -> Result<(), String> {
             cfg.save();
             return Ok(());
         }
-        Cmd::SshSetup { host, port } => return sshkey::setup(host, *port, None, &target::print_sink()),
+        Cmd::SshSetup { host, port, password_stdin } => {
+            let pw = if *password_stdin {
+                let mut l = String::new();
+                std::io::stdin().read_line(&mut l).map_err(|e| e.to_string())?;
+                Some(l.trim_end_matches(['\r', '\n']).to_string())
+            } else {
+                None
+            };
+            return sshkey::setup(host, *port, pw.as_deref(), &target::print_sink());
+        }
         Cmd::Templates => {
             for (n, t) in assets::TEMPLATES {
                 println!("  {n:24} {}", assets::template_desc(t));
@@ -217,14 +266,15 @@ fn run_cli(c: Cmd, on: Option<&str>, dir: Option<&str>) -> Result<(), String> {
                 return Err(format!("can't reach {}: {}", place.target.label(), h.error));
             }
             println!("machine:  {} ({}, {}), winebox folder {}", place.target.label(), h.user, h.arch, h.base_abs);
-            println!("docker:   {}", if !h.docker { "NOT INSTALLED -> winebox setup-host" } else if !h.docker_access { "installed, but no access -> winebox setup-host (adds you to the docker group)" } else { "ok" });
-            println!("compose:  {}", h.compose);
+            println!("system:   {}{}", h.os, if h.container.is_empty() { String::new() } else { format!(" (inside a {} container)", h.container) });
+            println!("docker:   {}", if !h.docker { "not installed (winebox setup-host installs it)".to_string() } else if !h.docker_access { "installed, but no access -> winebox setup-host (adds you to the docker group)".into() } else { format!("ok, compose {}, image {}", h.compose, h.image) });
+            println!("native:   {}", if h.native_ok { format!("ok, {} (apps run as {} services)", h.wine, h.svc) } else { "not set up (winebox setup-native: Wine straight on this machine, no Docker)".into() });
             println!("ntsync:   {}", if h.ntsync { "on".to_string() } else if h.ntsync_module { "off -> winebox setup-host".into() } else { format!("kernel {} has none (works, slower)", h.kernel) });
-            println!("image:    {}", h.image);
             println!("free:     {}", h.free);
             Ok(())
         }
-        Cmd::SetupHost => ctx.host_setup(None),
+        Cmd::SetupHost { password_stdin } => ctx.host_setup(stdin_pw(password_stdin)?),
+        Cmd::SetupNative { password_stdin } => ctx.native_setup(stdin_pw(password_stdin)?),
         Cmd::Build { no_cache } => ctx.build_image(no_cache),
         Cmd::List => {
             let apps = ctx.list_apps()?;
@@ -233,11 +283,12 @@ fn run_cli(c: Cmd, on: Option<&str>, dir: Option<&str>) -> Result<(), String> {
             }
             for a in apps {
                 let exe = a.get("EXE");
-                println!("  {:20} {:16} {:30} {}", a.name, a.short_state(), a.status, if exe.is_empty() { "(no EXE yet)".into() } else { exe });
+                println!("  {:20} {:7} {:16} {:30} {}", a.name, a.runtime(), a.short_state(), a.status, if exe.is_empty() { "(no EXE yet)".into() } else { exe });
             }
             Ok(())
         }
-        Cmd::New { name, template, exe, folder, server_folder, ports } => {
+        Cmd::New { name, template, exe, folder, server_folder, ports, native, docker } => {
+            let rt = if native { "native" } else if docker { "docker" } else { ctx.health().default_runtime() };
             let src = if let Some(e) = exe {
                 Source::LocalExe(e)
             } else if let Some(f) = folder {
@@ -247,11 +298,14 @@ fn run_cli(c: Cmd, on: Option<&str>, dir: Option<&str>) -> Result<(), String> {
             } else {
                 Source::None
             };
-            ctx.new_app(&name, &template, src, ports.as_deref())?;
+            ctx.new_app(&name, &template, src, ports.as_deref(), rt)?;
             println!("next: winebox up {name}    then: winebox logs {name} -f");
             Ok(())
         }
         Cmd::Apply { name } => ctx.apply(&name),
+        Cmd::Update { name } => ctx.update_now(&name),
+        Cmd::CheckUpdate { name } => ctx.check_update(&name),
+        Cmd::Console { name } => ctx.console(&name),
         Cmd::Up { name } => ctx.up(&name),
         Cmd::Down { name } => ctx.down(&name),
         Cmd::Restart { name } => ctx.restart(&name),
@@ -343,6 +397,15 @@ fn run_cli(c: Cmd, on: Option<&str>, dir: Option<&str>) -> Result<(), String> {
         Cmd::Delete { name, no_backup } => ctx.delete_app(&name, !no_backup),
         _ => unreachable!(),
     }
+}
+
+fn stdin_pw(on: bool) -> Result<Option<String>, String> {
+    if !on {
+        return Ok(None);
+    }
+    let mut l = String::new();
+    std::io::stdin().read_line(&mut l).map_err(|e| e.to_string())?;
+    Ok(Some(l.trim_end_matches(['\r', '\n']).to_string()))
 }
 
 pub fn default_out_dir() -> PathBuf {

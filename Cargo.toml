@@ -1,6 +1,6 @@
 [package]
 name = "winebox"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Run any Windows .exe / game server in Docker on Linux (Wine 11 + ntsync). GUI, TUI and CLI; drives Docker locally, over SSH or in WSL."
 

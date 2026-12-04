@@ -1,4 +1,4 @@
-//! Everything winebox does, independent of GUI/TUI/CLI. All work happens on the Docker machine
+//! Everything winebox does, independent of GUI/TUI/CLI. All work happens on the server
 //! (the Target) through bash scripts; files move as tar streams over stdin/stdout.
 
 use crate::assets;
@@ -14,7 +14,7 @@ pub const IMAGE: &str = "winebox:latest";
 #[derive(Clone)]
 pub struct Ctx {
     pub target: Target,
-    /// folder on the Docker machine, e.g. ~/winebox
+    /// folder on the server, e.g. ~/winebox
     pub base: String,
     pub sink: Sink,
 }
@@ -35,6 +35,9 @@ impl AppInfo {
     }
     pub fn get(&self, k: &str) -> String {
         envfile::get(&self.env, k).unwrap_or_default()
+    }
+    pub fn runtime(&self) -> String {
+        envfile::get_or(&self.env, "WB_RUNTIME", "docker")
     }
     pub fn short_state(&self) -> String {
         if self.running() {
@@ -70,6 +73,12 @@ pub struct Health {
     pub free: String,
     pub arch: String,
     pub base_abs: String,
+    /// native runtime (Wine directly on the machine)
+    pub wine: String,
+    pub native_ok: bool,
+    pub svc: String,
+    pub container: String,
+    pub os: String,
 }
 
 impl Health {
@@ -78,14 +87,21 @@ impl Health {
             return format!("can't reach: {}", self.error);
         }
         let mut v = vec![];
-        v.push(if !self.docker { "Docker: NOT INSTALLED".into() } else if !self.docker_access { "Docker: no access (user not in docker group?)".into() } else { format!("Docker ok, compose {}", self.compose) });
+        v.push(if !self.docker { "Docker: not installed".into() } else if !self.docker_access { "Docker: no access (user not in docker group?)".into() } else { format!("Docker ok (image {})", self.image) });
+        v.push(if self.native_ok { format!("Native ok ({})", self.wine) } else { "Native: not set up".into() });
         v.push(if self.ntsync { "ntsync ok".into() } else if self.ntsync_module { "ntsync: off (Set up server turns it on)".into() } else { format!("ntsync: kernel {} has none (still works, slower)", self.kernel) });
-        v.push(format!("image {}", self.image));
         v.push(format!("{} free", self.free));
         v.join(" | ")
     }
     pub fn needs_setup(&self) -> bool {
-        self.reachable && (!self.docker || !self.docker_access || (!self.ntsync && self.ntsync_module))
+        self.reachable && (!(self.docker && self.docker_access) && !self.native_ok || (!self.ntsync && self.ntsync_module))
+    }
+    pub fn docker_ok(&self) -> bool {
+        self.docker && self.docker_access
+    }
+    /// what new apps should use here by default
+    pub fn default_runtime(&self) -> &'static str {
+        if self.docker_ok() || !self.native_ok { "docker" } else { "native" }
     }
 }
 
@@ -104,7 +120,7 @@ pub enum Source {
     LocalFolder(std::path::PathBuf),
     /// an .exe on this computer: its whole folder is copied, EXE points at it
     LocalExe(std::path::PathBuf),
-    /// a folder that is already on the Docker machine
+    /// a folder that is already on the server
     ServerFolder(String),
 }
 
@@ -145,7 +161,7 @@ impl Ctx {
 
     /// common start of every script: strict mode, cd into the winebox folder
     pub fn prelude(&self) -> String {
-        format!("set -eo pipefail\nB={}\nmkdir -p \"$B/apps\"\ncd \"$B\"\nB=$(pwd)\n", self.base_expr())
+        format!("set -eo pipefail\nB={}\nmkdir -p \"$B/apps\"\ncd \"$B\"\nB=$(pwd)\n{}", self.base_expr(), SH_HELPERS)
     }
 
     pub fn sh(&self, body: &str) -> Result<String, String> {
@@ -171,6 +187,11 @@ echo "user=$(id -un)"
 echo "group=$(id -nG | grep -qw docker && echo yes || echo no)"
 echo "free=$(df -h "$B" | awk 'NR==2{print $4}')"
 echo "arch=$(uname -m)"
+echo "wine=$(wine --version 2>/dev/null || true)"
+echo "native=$([ -f runtime/.native-ok ] && command -v wine >/dev/null && echo yes || echo no)"
+echo "svc=$([ -f runtime/bin/wb-native ] && bash runtime/bin/wb-native mode 2>/dev/null || echo '?')"
+echo "ctr=$(systemd-detect-virt -c 2>/dev/null || true)"
+echo "os=$( (. /etc/os-release && echo "$PRETTY_NAME") 2>/dev/null || uname -s)"
 "#;
         let mut h = Health::default();
         match self.sh(script) {
@@ -198,6 +219,11 @@ echo "arch=$(uname -m)"
                         "group" => h.in_docker_group = yes,
                         "free" => h.free = v.into(),
                         "arch" => h.arch = v.into(),
+                        "wine" => h.wine = v.into(),
+                        "native" => h.native_ok = yes,
+                        "svc" => h.svc = v.into(),
+                        "ctr" => h.container = if v == "none" { String::new() } else { v.into() },
+                        "os" => h.os = v.into(),
                         _ => {}
                     }
                 }
@@ -234,6 +260,28 @@ s modprobe ntsync 2>/dev/null || true
 if [ -e /dev/ntsync ]; then echo ntsync | s tee /etc/modules-load.d/ntsync.conf >/dev/null; echo "   on, and loads at every boot"
 else echo "   this kernel ($(uname -r)) has no ntsync (needs 6.14+). Everything still works, a bit slower."; fi
 echo "== done"
+"#;
+        match password {
+            Some(pw) => {
+                let script = format!("export WB_PW_MODE=1\n{}{}", self.prelude(), body);
+                self.target.stream(&script, Some(Box::new(std::io::Cursor::new(format!("{pw}\n").into_bytes()))), &self.sink)
+            }
+            None => self.target.interactive(&(self.prelude() + body)),
+        }
+    }
+
+    /// Native runtime: install Wine 11 + tools (sudo part), then noVNC/winetricks/steamcmd + prefix template.
+    pub fn native_setup(&self, password: Option<String>) -> Result<(), String> {
+        self.sync_native()?;
+        let body = r#"
+if [ "$(id -u)" = 0 ]; then s() { "$@"; }
+elif [ -n "${WB_PW_MODE:-}" ]; then IFS= read -r PW; s() { printf '%s\n' "$PW" | sudo -S -p '' "$@"; }
+  printf '%s\n' "$PW" | sudo -S -p '' true || { echo "sudo password was wrong (or this user can't use sudo)"; exit 1; }
+else s() { sudo "$@"; }; fi
+# hide apt/wget progress noise; errors and the == steps still show
+filt() { grep --line-buffered -vE '^(Get:|Hit:|Ign:|Selecting|Preparing|Unpacking|Setting up|Processing|Reading|Building|Fetched|\(Reading)| +[0-9]+K [. ]|^Executing |^Created symlink' || true; }
+s bash "$B/runtime/bin/wb-native" setup-root "$(id -un)" 2>&1 | filt
+bash "$B/runtime/bin/wb-native" setup-user 2>&1 | filt
 "#;
         match password {
             Some(pw) => {
@@ -292,11 +340,19 @@ echo "== done"
     pub fn list_apps(&self) -> Result<Vec<AppInfo>, String> {
         let script = r#"
 declare -A ST
-while IFS=$'\t' read -r n s; do ST[$n]=$s; done < <(docker ps -a --format '{{.Names}}	{{.Status}}' 2>/dev/null || true)
+while IFS=$'\t' read -r n s; do ST[$n]=$s; done < <(command -v docker >/dev/null && docker ps -a --format '{{.Names}}	{{.Status}}' 2>/dev/null || true)
 for d in apps/*/; do
   [ -f "$d/app.env" ] || continue
-  n=$(basename "$d"); s=${ST[wb-$n]:-not created}; ph=
-  case "$s" in Up*) ph=$(docker exec "wb-$n" cat /tmp/winebox-state 2>/dev/null || true) ;; esac
+  n=$(basename "$d"); ph=
+  if [ "$(wb_rt "$n")" = native ]; then
+    if [ -f runtime/bin/wb-native ]; then
+      read -r ns ph < <(bash runtime/bin/wb-native status "$n" 2>/dev/null || echo "stopped")
+      case "$ns" in running) s="Up (native)" ;; restarting|failed) s="Restarting (native, $ns)" ;; *) s="Exited (native)" ;; esac
+    else s="not created (native runtime not set up)"; fi
+  else
+    s=${ST[wb-$n]:-not created}
+    case "$s" in Up*) ph=$(docker exec "wb-$n" cat /tmp/winebox-state 2>/dev/null || true) ;; esac
+  fi
   printf '%s\t%s\t%s\t%s\n' "$n" "$s" "$ph" "$(base64 -w0 "$d/app.env")"
 done
 "#;
@@ -328,7 +384,8 @@ done
         self.save_env(name, &envfile::set(&t, key, value))
     }
 
-    pub fn new_app(&self, name: &str, template: &str, source: Source, ports: Option<&str>) -> Result<(), String> {
+    /// runtime: "docker" or "native"
+    pub fn new_app(&self, name: &str, template: &str, source: Source, ports: Option<&str>, runtime: &str) -> Result<(), String> {
         need_name(name)?;
         let tpl = assets::template(template).ok_or(format!("no template '{template}'"))?;
         let existing = self.list_apps()?;
@@ -340,6 +397,11 @@ done
             vnc += 1;
         }
         let mut env = envfile::set(tpl, "WB_VNC_PORT", &vnc.to_string());
+        env = envfile::set(&env, "WB_RUNTIME", runtime);
+        if envfile::get_or(&env, "VNC_PASSWORD", "").is_empty() {
+            // the screen gets a password from the start (only the first 8 characters count for VNC)
+            env = envfile::set(&env, "VNC_PASSWORD", &random_password());
+        }
         if let Some(p) = ports.filter(|p| !p.trim().is_empty()) {
             env = envfile::set(&env, "WB_PORTS", p.trim());
         }
@@ -365,7 +427,7 @@ done
         };
         r?;
         self.apply(name)?;
-        self.log(&format!("created app '{name}' (template {template}). Check its settings, then Start."));
+        self.log(&format!("created app '{name}' (template {template}, runs with {runtime}). Check its settings, then Start."));
         Ok(())
     }
 
@@ -374,7 +436,14 @@ done
         if keep_backup {
             self.backup(name, false)?;
         }
-        self.sh_stream(&format!("cd apps/{name} && {} docker compose down --remove-orphans 2>&1 || true; cd \"$B\" && rm -rf apps/{name} && echo 'deleted {name}'", DOTENV), None)
+        self.sh_stream(
+            &format!(
+                "if [ \"$(wb_rt {name})\" = native ]; then [ -f runtime/bin/wb-native ] && bash runtime/bin/wb-native remove {name} 2>&1 || true; \
+                 elif command -v docker >/dev/null; then (cd apps/{name} && {DOTENV} docker compose down --remove-orphans 2>&1) || true; fi; \
+                 rm -rf apps/{name} && echo 'deleted {name}'"
+            ),
+            None,
+        )
     }
 
     /// app.env -> compose.yml (+ ntsync overlay, install.sh, host .env)
@@ -428,10 +497,40 @@ done
         Ok(())
     }
 
+    pub fn runtime(&self, name: &str) -> Result<String, String> {
+        Ok(envfile::get_or(&self.app_env(name)?, "WB_RUNTIME", "docker"))
+    }
+
+    /// keep the native runtime scripts on the machine current (tiny; done before every native action)
+    pub fn sync_native(&self) -> Result<(), String> {
+        let files: Vec<(&str, &[u8], u32)> = assets::NATIVE_FILES.iter().map(|(n, c)| (*n, c.as_bytes(), 0o755)).collect();
+        self.put_files("runtime/bin", &files)?;
+        let names: Vec<String> = assets::TEMPLATES.iter().map(|(n, _)| format!("{n}.env")).collect();
+        let tpls: Vec<(&str, &[u8], u32)> = assets::TEMPLATES.iter().zip(&names).map(|((_, c), n)| (n.as_str(), c.as_bytes(), 0o644)).collect();
+        self.put_files("runtime/templates", &tpls)?;
+        // the server-side `wb` command (works without this app)
+        self.sh("[ -f runtime/.native-ok ] && mkdir -p ~/.local/bin && ln -sfn \"$B/runtime/bin/wb-native\" ~/.local/bin/wb; true").map(|_| ())
+    }
+
+    fn native(&self, args: &str) -> Result<(), String> {
+        self.sync_native()?;
+        self.sh_stream(
+            &format!("[ -f runtime/.native-ok ] || {{ echo 'the native runtime is not set up on this machine yet: use Set up server -> Native (or: winebox setup-native)'; exit 1; }}\nbash runtime/bin/wb-native {args} 2>&1"),
+            None,
+        )
+    }
+
     pub fn up(&self, name: &str) -> Result<(), String> {
-        self.ensure_image()?;
+        let native = self.runtime(name)? == "native";
+        if !native {
+            self.ensure_image()?;
+        }
         self.apply(name)?;
-        self.compose(name, "up -d --remove-orphans")?;
+        if native {
+            self.native(&format!("start {name}"))?;
+        } else {
+            self.compose(name, "up -d --remove-orphans")?;
+        }
         let env = self.app_env(name)?;
         if envfile::get_or(&env, "VNC", "0") == "1" {
             self.log(&format!("screen: use 'Open screen' (port {})", envfile::get_or(&env, "WB_VNC_PORT", "6080")));
@@ -442,10 +541,18 @@ done
 
     pub fn down(&self, name: &str) -> Result<(), String> {
         self.log(&format!("stopping {name} (lets it save first; can take up to a couple of minutes)..."));
-        self.compose(name, "down")
+        if self.runtime(name)? == "native" {
+            self.native(&format!("stop {name}"))
+        } else {
+            self.compose(name, "down")
+        }
     }
 
     pub fn restart(&self, name: &str) -> Result<(), String> {
+        if self.runtime(name)? == "native" {
+            self.apply(name)?;
+            return self.native(&format!("restart {name}"));
+        }
         self.ensure_image()?;
         self.apply(name)?;
         self.compose(name, "up -d --remove-orphans")?;
@@ -453,6 +560,9 @@ done
     }
 
     pub fn status(&self, name: &str) -> Result<(), String> {
+        if self.runtime(name)? == "native" {
+            return self.native(&format!("status {name}"));
+        }
         self.compose(name, "ps -a")?;
         let _ = self.sh_stream(&format!("docker exec wb-{name} cat /tmp/winebox-state 2>/dev/null | sed 's/^/phase: /' || true"), None);
         Ok(())
@@ -473,7 +583,10 @@ done
     pub fn logs_child(&self, name: &str, tail: u32, follow: bool) -> Result<Child, String> {
         need_name(name)?;
         let f = if follow { "-f" } else { "" };
-        self.target.spawn(&(self.prelude() + &format!("docker logs --tail {tail} {f} wb-{name} 2>&1")), false)
+        self.target.spawn(
+            &(self.prelude() + &format!("if [ \"$(wb_rt {name})\" = native ]; then exec bash runtime/bin/wb-native logs {name} {tail} {f}; else exec docker logs --tail {tail} {f} wb-{name} 2>&1; fi")),
+            false,
+        )
     }
 
     pub fn logs(&self, name: &str, tail: u32, follow: bool) -> Result<(), String> {
@@ -481,27 +594,35 @@ done
         self.target.finish(c, None, &self.sink)
     }
 
+    fn prepare_tool(&self, name: &str) -> Result<(), String> {
+        if self.runtime(name)? == "native" {
+            self.sync_native()?;
+        } else {
+            self.ensure_image()?;
+        }
+        self.apply(name)
+    }
+
     fn exec_prefix(&self, name: &str, tty: bool) -> String {
         // running: exec into it; stopped: one-off container of the app
         let t = if tty { "-it" } else { "-i" };
         format!(
-            "cd apps/{name} && {DOTENV} if [ \"$(docker inspect -f '{{{{.State.Running}}}}' wb-{name} 2>/dev/null)\" = true ]; then X=(docker exec {t} -u wine wb-{name} /usr/local/bin/wb-run.sh); else X=(docker compose run --rm {} --service-ports app); fi; ",
+            "if [ \"$(wb_rt {name})\" = native ]; then X=(bash \"$B/runtime/bin/wb-native\" run {name}); cd apps/{name}; \
+             else cd apps/{name} && {DOTENV} if [ \"$(docker inspect -f '{{{{.State.Running}}}}' wb-{name} 2>/dev/null)\" = true ]; then X=(docker exec {t} -u wine wb-{name} /usr/local/bin/wb-run.sh); else X=(docker compose run --rm {} --service-ports app); fi; fi; ",
             if tty { "" } else { "-T" }
         )
     }
 
     pub fn exec_interactive(&self, name: &str, tool: &str, args: &[String]) -> Result<(), String> {
         need_name(name)?;
-        self.ensure_image()?;
-        self.apply(name)?;
+        self.prepare_tool(name)?;
         let a: Vec<String> = args.iter().map(|s| sq(s)).collect();
         self.target.interactive(&(self.prelude() + &self.exec_prefix(name, true) + &format!("\"${{X[@]}}\" {tool} {}", a.join(" "))))
     }
 
     pub fn winetricks(&self, name: &str, verbs: &str) -> Result<(), String> {
         need_name(name)?;
-        self.ensure_image()?;
-        self.apply(name)?;
+        self.prepare_tool(name)?;
         let v: Vec<String> = verbs.split_whitespace().map(sq).collect();
         self.log(&format!("winetricks {verbs} (can take 10+ minutes for dotnet)..."));
         self.sh_stream(&(self.exec_prefix(name, false) + &format!("\"${{X[@]}}\" winetricks -q {} 2>&1", v.join(" "))), None)
@@ -510,8 +631,7 @@ done
     /// Steam login without a terminal: credentials go in on stdin (never on a command line).
     pub fn steam_login(&self, name: &str, user: &str, password: &str, guard: &str) -> Result<(), String> {
         need_name(name)?;
-        self.ensure_image()?;
-        self.apply(name)?;
+        self.prepare_tool(name)?;
         let input = format!("{user}\n{password}\n{guard}\n");
         self.sh_stream(&(self.exec_prefix(name, false) + "\"${X[@]}\" steam-login-stdin 2>&1"), Some(Box::new(std::io::Cursor::new(input.into_bytes()))))?;
         self.set_env(name, "STEAM_LOGIN", user)?;
@@ -520,7 +640,7 @@ done
     }
 
     // ------------------------------------------------------------ backup / restore
-    /// tar.gz in backups/ on the Docker machine; returns its path relative to the winebox folder
+    /// tar.gz in backups/ on the server; returns its path relative to the winebox folder
     pub fn backup(&self, name: &str, small: bool) -> Result<String, String> {
         need_name(name)?;
         // small = settings + saves: everything except the re-downloadable parts of data/
@@ -540,7 +660,7 @@ done
         };
         let out = self.sh(&format!(
             "mkdir -p backups; f=\"$B/backups/{name}-$(date +%Y%m%d-%H%M%S){}.tar.gz\"\n\
-             [ \"$(docker inspect -f '{{{{.State.Running}}}}' wb-{name} 2>/dev/null)\" = true ] && echo 'note: app is running; files being written right now may be inconsistent' >&2\n\
+             wb_running {name} && echo 'note: app is running; files being written right now may be inconsistent' >&2\n\
              cd apps\n{members}\
              tar -czf \"$f\" --warning=no-file-changed --exclude={name}/sidecar/node_modules \"${{m[@]}}\" || [ $? = 1 ]\necho \"${{f#$B/}}\"",
             if small { "-small" } else { "" }
@@ -555,7 +675,7 @@ done
         Ok(self.sh("ls -1t backups/*.tar.gz 2>/dev/null || true")?.lines().map(|s| s.to_string()).collect())
     }
 
-    /// put a backup (path on the Docker machine, relative to winebox folder) back; current copy is backed up first
+    /// put a backup (path on the server, relative to winebox folder) back; current copy is backed up first
     pub fn restore(&self, file: &str, name: Option<&str>) -> Result<(), String> {
         let fname = file.rsplit('/').next().unwrap_or(file);
         let guess = fname.split('-').take_while(|p| !p.chars().all(|c| c.is_ascii_digit()) || p.len() != 8).collect::<Vec<_>>().join("-");
@@ -569,7 +689,7 @@ done
         let small = fname.contains("-small");
         if self.sh(&format!("[ -d apps/{name} ] && echo y || true"))?.trim() == "y" {
             self.log("backing up the current copy first...");
-            let _ = self.compose(&name, "down");
+            let _ = self.down(&name);
             self.backup(&name, small)?;
         }
         let put = if small {
@@ -585,7 +705,7 @@ done
         self.apply(&name)
     }
 
-    /// copy a file from the Docker machine to this computer
+    /// copy a file from the server to this computer
     pub fn fetch(&self, rel: &str, local: &Path) -> Result<(), String> {
         let mut f = std::fs::File::create(local).map_err(|e| format!("{}: {e}", local.display()))?;
         let n = self.target.download(&(self.prelude() + &format!("cat {}", sq(rel))), &mut f, &self.sink)?;
@@ -593,7 +713,7 @@ done
         Ok(())
     }
 
-    /// copy a file from this computer to the Docker machine
+    /// copy a file from this computer to the server
     pub fn send(&self, local: &Path, rel: &str) -> Result<(), String> {
         let f = std::fs::File::open(local).map_err(|e| format!("{}: {e}", local.display()))?;
         self.log(&format!("sending {} ...", local.display()));
@@ -601,12 +721,20 @@ done
     }
 
     // ------------------------------------------------------------ pack / load / deploy
-    /// Start a process on the Docker machine that writes a bundle .tar to its stdout.
+    /// Start a process on the server that writes a bundle .tar to its stdout.
     fn pack_child(&self, o: &PackOpts) -> Result<Child, String> {
-        let apps = if o.apps.is_empty() { self.list_apps()?.into_iter().map(|a| a.name).collect() } else { o.apps.clone() };
+        let all = self.list_apps()?;
+        let apps: Vec<String> = if o.apps.is_empty() { all.iter().map(|a| a.name.clone()).collect() } else { o.apps.clone() };
         for a in &apps {
             need_name(a)?;
             self.apply(a)?;
+        }
+        // the Docker image is only needed for apps that run with Docker
+        let any_docker = all.iter().any(|a| apps.contains(&a.name) && a.runtime() != "native");
+        let mut o = o.clone();
+        if !any_docker && !o.no_image {
+            self.log("only native apps: the Docker image is left out");
+            o.no_image = true;
         }
         if !o.no_image {
             self.ensure_image()?;
@@ -622,6 +750,9 @@ done
         }
         for (n, c) in assets::TEMPLATES {
             files.push((format!("winebox-bundle/templates/{n}.env"), c.as_bytes().to_vec(), 0o644));
+        }
+        for (n, c) in assets::NATIVE_FILES {
+            files.push((format!("winebox-bundle/runtime/bin/{n}"), c.as_bytes().to_vec(), 0o755));
         }
         if cfg!(target_os = "linux") {
             if let Ok(b) = std::env::current_exe().and_then(std::fs::read) {
@@ -642,7 +773,7 @@ done
         let img = if o.no_image { String::new() } else { format!("echo 'saving image (a few minutes)...'; docker save {IMAGE} | gzip -1 > {stage}/winebox-bundle/winebox-image.tar.gz\n") };
         let script = format!(
             "{}exec 3>&1 1>&2\ntrap 'rm -rf \"$B/{stage}\"' EXIT\n\
-             for a in {apps_l}; do [ \"$(docker inspect -f '{{{{.State.Running}}}}' wb-$a 2>/dev/null)\" = true ] && echo \"note: $a is running; its saves are copied while in use (stop it first for a 100% clean copy)\"; done\n\
+             for a in {apps_l}; do [ -n \"$a\" ] && wb_running $a && echo \"note: $a is running; its saves are copied while in use (stop it first for a 100% clean copy)\"; done\n\
              {img}echo 'packing...'\n\
              tar -c -C {stage} winebox-bundle {excl} -C \"$B\" --transform 's,^apps/,winebox-bundle/apps/,S' {members} >&3\n",
             self.prelude(),
@@ -699,7 +830,7 @@ done
         )
     }
 
-    /// a bundle .tar on THIS computer -> unpacked + loaded on the Docker machine
+    /// a bundle .tar on THIS computer -> unpacked + loaded on the server
     pub fn load_file(&self, file: &Path, o: &LoadOpts) -> Result<(), String> {
         let f = std::fs::File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
         self.log(&format!("loading {} into {} on {} ...", file.display(), self.base, self.target.label()));
@@ -713,8 +844,13 @@ done
         if !theirs.reachable {
             return Err(format!("can't reach {}: {}", to.target.label(), theirs.error));
         }
-        if !theirs.docker || !theirs.docker_access {
-            return Err(format!("{}: Docker isn't ready there ({}). Use Set up server on it first.", to.target.label(), theirs.summary()));
+        let mine = self.list_apps()?;
+        let sending: Vec<&AppInfo> = mine.iter().filter(|a| o.apps.is_empty() || o.apps.contains(&a.name)).collect();
+        if sending.iter().any(|a| a.runtime() != "native") && !theirs.docker_ok() {
+            return Err(format!("{}: Docker isn't ready there ({}). Use Set up server -> Docker on it first.", to.target.label(), theirs.summary()));
+        }
+        if sending.iter().any(|a| a.runtime() == "native") && !theirs.native_ok {
+            return Err(format!("{}: the native runtime isn't set up there. Use Set up server -> Native on it first (or switch the app to Docker).", to.target.label()));
         }
         if theirs.image == "ok" && !o.no_image {
             self.log("the other side already has the current image: not sending it");
@@ -739,7 +875,41 @@ done
     pub fn vnc_url(&self, name: &str) -> Result<(String, u16), String> {
         let env = self.app_env(name)?;
         let port: u16 = envfile::get_or(&env, "WB_VNC_PORT", "6080").parse().unwrap_or(6080);
-        Ok((format!("http://localhost:{port}/"), port))
+        let pw = envfile::get_or(&env, "VNC_PASSWORD", "");
+        // the owner opening it from winebox doesn't have to type the password
+        let pwq: String = pw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let extra = if pwq.is_empty() || pwq != pw { String::new() } else { format!("&password={pwq}") };
+        Ok((format!("http://localhost:{port}/vnc.html?autoconnect=true&resize=scale{extra}"), port))
+    }
+
+    // ------------------------------------------------------------ updates / console
+    /// stop (saves) -> download updates (Steam build, download URL) -> start again if it was running
+    pub fn update_now(&self, name: &str) -> Result<(), String> {
+        need_name(name)?;
+        self.sync_native()?;
+        if self.runtime(name)? != "native" {
+            self.ensure_image()?;
+        }
+        self.apply(name)?;
+        self.log(&format!("updating {name}: it is stopped (and saves) first if running..."));
+        self.sh_stream(&format!("bash runtime/bin/wb-native update {name} 2>&1"), None)
+    }
+
+    pub fn check_update(&self, name: &str) -> Result<(), String> {
+        need_name(name)?;
+        self.prepare_tool(name)?;
+        self.sh_stream(&(self.exec_prefix(name, false) + "\"${X[@]}\" check-update 2>&1"), None)
+    }
+
+    /// shell command that opens the app's live console (tmux for native apps)
+    pub fn console_script(&self, name: &str) -> String {
+        format!("{}bash runtime/bin/wb-native console {name}", self.prelude())
+    }
+
+    pub fn console(&self, name: &str) -> Result<(), String> {
+        need_name(name)?;
+        self.sync_native()?;
+        self.target.interactive(&self.console_script(name))
     }
 
     /// Open the app's screen in the browser; over SSH a tunnel is started (returned: keep it alive).
@@ -781,6 +951,11 @@ done
         Ok(self.sh(&format!("mkdir -p apps/{name}/data && cd apps/{name}/data && pwd"))?.trim().to_string())
     }
 }
+
+/// bash helpers available in every script: an app's runtime, and whether it runs
+pub const SH_HELPERS: &str = r#"wb_rt() { local r; r=$(sed -n 's/^[[:space:]]*WB_RUNTIME=[[:space:]]*//p' "$B/apps/$1/app.env" 2>/dev/null | tail -1); echo "${r:-docker}"; }
+wb_running() { if [ "$(wb_rt "$1")" = native ]; then [ -f "$B/runtime/bin/wb-native" ] && bash "$B/runtime/bin/wb-native" status "$1" 2>/dev/null | grep -q '^running'; else [ "$(docker inspect -f '{{.State.Running}}' "wb-$1" 2>/dev/null)" = true ]; fi; }
+"#;
 
 /// sets COMPOSE_FILE/PUID/PGID for this host. The app runs as whoever OWNS the app folder, never root.
 pub const DOTENV: &str = r#"F=compose.yml; [ -e /dev/ntsync ] && F=compose.yml:compose.ntsync.yml; U=$(stat -c %u .); G=$(stat -c %g .); if [ "$U" = 0 ]; then U=${SUDO_UID:-1000}; G=${SUDO_GID:-$U}; fi; printf 'COMPOSE_FILE=%s\nPUID=%s\nPGID=%s\n' "$F" "$U" "$G" > .env;"#;
@@ -870,6 +1045,23 @@ pub fn gen_compose(name: &str, env: &str, sink: &Sink) -> String {
         }
     }
     y.join("\n") + "\n"
+}
+
+pub fn random_password() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // no confusable characters (0/O, 1/l/I)
+    const A: &[u8] = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    h.write_u32(std::process::id());
+    let mut x = h.finish();
+    (0..8)
+        .map(|_| {
+            let c = A[(x % A.len() as u64) as usize] as char;
+            x = x / A.len() as u64 ^ x.rotate_left(17).wrapping_mul(0x9E3779B97F4A7C15);
+            c
+        })
+        .collect()
 }
 
 fn now() -> u64 {
