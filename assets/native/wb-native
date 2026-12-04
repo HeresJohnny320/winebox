@@ -187,8 +187,20 @@ rotate_log() { local f="$1/winebox.log"; [ -f "$f" ] && [ "$(stat -c %s "$f")" -
 
 plain_pid() { local f="$(app_dir "$1")/.pid"; [ -f "$f" ] && kill -0 "$(cat "$f")" 2>/dev/null && cat "$f"; }
 
+ensure_vnc_pw() { # screen on + no password -> make one (also for Docker apps started with wb)
+  local f; f="$(app_dir "$1")/app.env"
+  grep -qE '^[[:space:]]*VNC=1' "$f" || return 0
+  grep -qE '^[[:space:]]*VNC_PASSWORD=[^[:space:]#]' "$f" && return 0
+  local pw; pw=$(tr -dc 'a-km-zA-HJ-NP-Z2-9' </dev/urandom | head -c 8)
+  if grep -qE '^[[:space:]]*#?[[:space:]]*VNC_PASSWORD=' "$f"; then
+    sed -i -E "0,/^[[:space:]]*#?[[:space:]]*VNC_PASSWORD=.*/s//VNC_PASSWORD=$pw/" "$f"
+  else echo "VNC_PASSWORD=$pw" >> "$f"; fi
+  echo "screen password for $1: $pw  (in its app.env)"
+}
+
 cmd_start() {
   local n=$1 d; d=$(app_dir "$n")
+  ensure_vnc_pw "$n"
   if [ "$(rt_of "$n")" != native ]; then dk "$n" up -d --remove-orphans; return; fi
   [ -f "$RT/.native-ok" ] || die "native runtime not set up here (winebox: Set up server -> Native)"
   rotate_log "$d"

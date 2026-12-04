@@ -448,7 +448,14 @@ done
 
     /// app.env -> compose.yml (+ ntsync overlay, install.sh, host .env)
     pub fn apply(&self, name: &str) -> Result<(), String> {
-        let env = self.app_env(name)?;
+        let mut env = self.app_env(name)?;
+        // the screen is never left open without a password
+        if envfile::get_or(&env, "VNC", "0") == "1" && envfile::get_or(&env, "VNC_PASSWORD", "").is_empty() {
+            let pw = random_password();
+            env = envfile::set(&env, "VNC_PASSWORD", &pw);
+            self.save_env(name, &env)?;
+            self.log(&format!("screen password for {name}: {pw}  (saved in its settings; Open screen fills it in)"));
+        }
         let compose = gen_compose(name, &env, &self.sink);
         let ntsync = "# added automatically when the host has /dev/ntsync (fast Windows thread sync)\nservices:\n  app:\n    devices:\n      - /dev/ntsync:/dev/ntsync\n";
         self.put_files(

@@ -13,6 +13,16 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("space-engineers-torch", include_str!("../assets/templates/space-engineers-torch.env")),
     ("space-engineers", include_str!("../assets/templates/space-engineers.env")),
     ("farming-simulator-25", include_str!("../assets/templates/farming-simulator-25.env")),
+    ("empyrion", include_str!("../assets/templates/empyrion.env")),
+    ("medieval-engineers", include_str!("../assets/templates/medieval-engineers.env")),
+    ("astroneer", include_str!("../assets/templates/astroneer.env")),
+    ("v-rising", include_str!("../assets/templates/v-rising.env")),
+    ("enshrouded", include_str!("../assets/templates/enshrouded.env")),
+    ("sons-of-the-forest", include_str!("../assets/templates/sons-of-the-forest.env")),
+    ("ark-survival-ascended", include_str!("../assets/templates/ark-survival-ascended.env")),
+    ("icarus", include_str!("../assets/templates/icarus.env")),
+    ("abiotic-factor", include_str!("../assets/templates/abiotic-factor.env")),
+    ("stormworks", include_str!("../assets/templates/stormworks.env")),
 ];
 
 /// native runtime (no Docker): installed into <winebox>/runtime/bin on the machine

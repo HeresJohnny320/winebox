@@ -1390,6 +1390,16 @@ fn nice_template(n: &str) -> &str {
         "space-engineers-torch" => "Space Engineers + Torch",
         "space-engineers" => "Space Engineers (vanilla)",
         "farming-simulator-25" => "Farming Simulator 25",
+        "empyrion" => "Empyrion - Galactic Survival",
+        "medieval-engineers" => "Medieval Engineers",
+        "astroneer" => "ASTRONEER",
+        "v-rising" => "V Rising",
+        "enshrouded" => "Enshrouded",
+        "sons-of-the-forest" => "Sons Of The Forest",
+        "ark-survival-ascended" => "ARK: Survival Ascended",
+        "icarus" => "Icarus",
+        "abiotic-factor" => "Abiotic Factor",
+        "stormworks" => "Stormworks",
         o => o,
     }
 }

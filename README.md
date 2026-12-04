@@ -25,6 +25,7 @@ command manages apps from a shell (see [Without the app](#without-the-app-the-wb
 - [Quick start](#quick-start-the-window)
 - [Your first server: Space Engineers + Torch](#example-space-engineers--torch)
 - [Farming Simulator 25](#example-farming-simulator-25)
+- [Ready-made game presets](#ready-made-game-presets)
 - [Any other .exe](#any-other-exe)
 - [The screen (VNC) and its password](#the-screen-vnc-and-its-password)
 - [Updates](#updates)
@@ -171,6 +172,31 @@ FS25's dedicated server is part of the full game (Windows), so you install your 
 Then turn on the dedicated server in the game's web interface (port 8080 by default) via
 **🖥 Open screen**. Ports and paths are in the template's comments (Advanced → edit app.env).
 
+## Ready-made game presets
+
+**➕ New app** → pick the game → **▶ Start**. Each preset downloads the Windows server from Steam
+(free, no login), sets the right program, ports and save folders, and turns the screen on so you
+can watch it like on a Windows desktop. All of them are **Windows-only** servers (no Linux version
+from the developer), which is exactly what winebox is for:
+
+| Preset | Steam app | Ports | Notes |
+|---|---|---|---|
+| Space Engineers + Torch / vanilla | 298740 | 27016/udp | makes a world on first start |
+| Farming Simulator 25 | 2300320 (your login) | 10823, 8080 | or your GIANTS copy |
+| Empyrion - Galactic Survival | 530870 | 30000-30004 | settings in `dedicated.yaml` |
+| Medieval Engineers | 367970 | 27016/udp | first start: configurator on the screen |
+| ASTRONEER | 728470 | 8777/udp | set PublicIP after first start |
+| V Rising | 1829350 | 9876-9877/udp | saves in `save-data` |
+| Enshrouded | 2278520 | 15636-15637/udp | `enshrouded_server.json` |
+| Sons Of The Forest | 2465200 | 8766, 27016, 9700 udp | `dedicatedserver.cfg` |
+| ARK: Survival Ascended | 2430930 | 7777/udp | 12+ GB RAM; change the admin password in Arguments |
+| Icarus | 2089300 | 17777, 27015 udp | |
+| Abiotic Factor | 2857200 | 7777, 27015 udp | name/players in Arguments |
+| Stormworks | 1247090 | 25564-25566/udp | `server_config.xml` |
+
+Each preset's first comment lines say where its settings and saves are. Servers with a Linux
+version (Valheim, Palworld, Satisfactory, Conan Exiles, ...) are better run natively without Wine.
+
 ## Any other .exe
 
 **➕ New app** → template **Any program (.exe)** → *an .exe on this computer* (its whole folder is copied) or *a folder*.
@@ -180,9 +206,9 @@ them under **Winetricks** (Advanced). Command-line programs work too; their outp
 
 ## The screen (VNC) and its password
 
-Each app can have a virtual desktop (**Screen (VNC)** on). **🖥 Open screen** opens it in your browser.
+Every app has a virtual desktop (**Screen (VNC)**, on by default) that shows the program just like a Windows desktop. **🖥 Open screen** opens it in your browser.
 
-- Every new app gets a **random screen password** (`VNC_PASSWORD`, shown in the settings,
+- The screen always has a password: winebox makes a **random one** the first time an app starts without one (`VNC_PASSWORD`, shown in the settings,
   change it any time). Only the first 8 characters count (that's how VNC works).
 - By default the screen listens on the server's **localhost only**, and winebox opens it through
   an SSH tunnel, so nobody else on your network can reach it at all.

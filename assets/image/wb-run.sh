@@ -45,21 +45,45 @@ mine() { # mine PATTERN -> pids whose cmdline matches and that run in our WINEPR
 }
 
 # ---------- virtual screen + optional browser VNC ----------
+# screen helpers (Xvfb, fluxbox, x11vnc, websockify) are tracked in a file: owner pid, then helper pids.
+# Native apps run under tmux, whose processes systemd can't clean up, so we do it ourselves.
+HELPERS="$(dirname "$STATE")/.screen-$DNUM"
+stop_display() { # only the owner closes the screen
+    [ -f "$HELPERS" ] || return 0
+    [ "$(head -1 "$HELPERS")" = "$$" ] || return 0
+    tail -n +2 "$HELPERS" | xargs -r kill 2>/dev/null || true
+    rm -f "$HELPERS"
+}
 start_display() {
-    if [ -e "/tmp/.X11-unix/X$DNUM" ] && xdotool getdisplaygeometry >/dev/null 2>&1; then return; fi
+    if [ -f "$HELPERS" ]; then
+        local owner; owner=$(head -1 "$HELPERS")
+        # someone (the running app) owns a working screen: share it (e.g. shell / winecfg while it runs)
+        if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && xdotool getdisplaygeometry >/dev/null 2>&1; then return; fi
+        # left over from a run that's gone: close it
+        tail -n +2 "$HELPERS" | xargs -r kill 2>/dev/null || true; rm -f "$HELPERS"; sleep 0.5
+    elif [ -e "/tmp/.X11-unix/X$DNUM" ] && xdotool getdisplaygeometry >/dev/null 2>&1; then
+        # a screen from an older winebox (no helper file): close what is ours on this display
+        pkill -u "$(id -u)" -f "^Xvfb $DISPLAY " 2>/dev/null || true
+        pkill -u "$(id -u)" -f "^x11vnc -display $DISPLAY " 2>/dev/null || true
+        [ -n "${VNC_LISTEN:-}" ] && { pkill -u "$(id -u)" -f "websockify.* $VNC_LISTEN " 2>/dev/null || true; }
+        sleep 0.5
+    fi
     rm -f "/tmp/.X$DNUM-lock" "/tmp/.X11-unix/X$DNUM"
-    Xvfb "$DISPLAY" -screen 0 "$SCREEN" -nolisten tcp -ac >/dev/null 2>&1 &
+    local pids=()
+    Xvfb "$DISPLAY" -screen 0 "$SCREEN" -nolisten tcp -ac >/dev/null 2>&1 & pids+=($!)
     for _ in $(seq 50); do [ -e "/tmp/.X11-unix/X$DNUM" ] && break; sleep 0.1; done
     if [ "$VNC" = 1 ]; then
-        fluxbox >/dev/null 2>&1 &
+        fluxbox >/dev/null 2>&1 & pids+=($!)
         local pw=() pf; pf="$(dirname "$STATE")/.vncpass-$DNUM"
         if [ -n "${VNC_PASSWORD:-}" ]; then
-            x11vnc -storepasswd "$VNC_PASSWORD" "$pf" >/dev/null 2>&1; pw=(-rfbauth "$pf")
-        else pw=(-nopw); fi
-        x11vnc -display "$DISPLAY" -forever -shared -quiet -localhost -rfbport "$VNC_RFB" "${pw[@]}" >/dev/null 2>&1 &
-        "$NOVNC_DIR/utils/websockify/run" --web "$NOVNC_DIR" "$VNC_LISTEN" "localhost:$VNC_RFB" >/dev/null 2>&1 &
+            x11vnc -storepasswd "$VNC_PASSWORD" "$pf" >/dev/null 2>&1; chmod 600 "$pf"; pw=(-rfbauth "$pf")
+        else pw=(-nopw); log "WARNING: the screen has no password (set VNC_PASSWORD)"; fi
+        x11vnc -display "$DISPLAY" -forever -shared -quiet -localhost -rfbport "$VNC_RFB" "${pw[@]}" >/dev/null 2>&1 & pids+=($!)
+        "$NOVNC_DIR/utils/websockify/run" --web "$NOVNC_DIR" "$VNC_LISTEN" "localhost:$VNC_RFB" >/dev/null 2>&1 & pids+=($!)
         log "VNC screen in your browser on port ${VNC_LISTEN##*:}"
     fi
+    printf '%s\n' "$$" "${pids[@]}" > "$HELPERS"
+    trap stop_display EXIT
 }
 
 # ---------- prefix ----------
