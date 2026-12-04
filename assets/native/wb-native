@@ -57,7 +57,9 @@ setup_root() {
         xdotool python3 procps file jq lib32gcc-s1 winbind tmux
       ;;
     *" fedora "*|*" rhel "*|*" centos "*)
-      dnf install -y wine xorg-x11-server-Xvfb x11vnc fluxbox xdotool python3 curl wget unzip p7zip p7zip-plugins \
+      # package names changed over Fedora releases (wget -> wget2-wget, p7zip -> 7zip): take what exists
+      pick() { for p; do dnf repoquery -q --latest-limit 1 "$p" 2>/dev/null | grep -q . && { echo "$p"; return; }; done; }
+      dnf install -y wine xorg-x11-server-Xvfb x11vnc fluxbox xdotool python3 curl $(pick wget2-wget wget) unzip $(pick 7zip p7zip-plugins p7zip) \
         cabextract xz procps-ng file jq glibc.i686 libgcc.i686 libstdc++.i686 samba-winbind-clients tmux
       ;;
     *" arch "*)
