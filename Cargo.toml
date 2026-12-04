@@ -1,0 +1,26 @@
+[package]
+name = "winebox"
+version = "1.0.0"
+edition = "2021"
+description = "Run any Windows .exe / game server in Docker on Linux (Wine 11 + ntsync). GUI, TUI and CLI; drives Docker locally, over SSH or in WSL."
+
+[features]
+# Windows: build a console exe (winebox-cli.exe) for terminals / the TUI
+console = []
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+tar = "0.4"
+base64 = "0.22"
+open = "5"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.15"
+ratatui = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""Space Engineers / Torch first start: no world yet -> make the server create one from a
+built-in scenario. Runs as PRESTART_CMD. Never touches an instance that already has a world.
+  NEW_WORLD    scenario folder in Content/CustomWorlds (default "Star System"; e.g. "Earth Planet", "Empty World")
+  WORLD_NAME   save name (default "My World");  SERVER_NAME (default WORLD_NAME)
+  SE_INSTANCE  instance folder (Torch: /data/app/Instance, vanilla DS: /data/instance)
+  ONLINE_MODE  PUBLIC / FRIENDS / PRIVATE (default PUBLIC);  MAX_PLAYERS (default 8)
+"""
+import os, re, sys
+inst = os.environ.get("SE_INSTANCE", "/data/app/Instance")
+cfg = os.path.join(inst, "SpaceEngineers-Dedicated.cfg")
+saves = os.path.join(inst, "Saves")
+if os.path.isdir(saves) and any(os.path.isdir(os.path.join(saves, d)) for d in os.listdir(saves)):
+    sys.exit(0)  # a world exists: leave everything alone
+world = os.environ.get("NEW_WORLD") or "Star System"
+src = os.path.join(os.environ.get("APP_DIR", "/data/app"), "Content", "CustomWorlds", world)
+if not os.path.isdir(src):
+    have = sorted(os.listdir(os.path.dirname(src))) if os.path.isdir(os.path.dirname(src)) else []
+    print(f"[winebox] NEW_WORLD '{world}' not found. Choose one of: {', '.join(have)}"); sys.exit(0)
+name = os.environ.get("WORLD_NAME") or "My World"
+server = os.environ.get("SERVER_NAME") or name
+mode = os.environ.get("ONLINE_MODE") or "PUBLIC"
+maxp = os.environ.get("MAX_PLAYERS") or "8"
+win = "Z:" + src.replace("/", "\\")
+def esc(s): return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+os.makedirs(inst, exist_ok=True)
+if not os.path.exists(cfg):
+    # minimal config; the server fills in every other setting with its defaults
+    open(cfg, "w", encoding="utf-8").write(f"""<?xml version="1.0"?>
+<MyConfigDedicated xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <SessionSettings>
+    <OnlineMode>{mode}</OnlineMode>
+    <MaxPlayers>{maxp}</MaxPlayers>
+  </SessionSettings>
+  <IP>0.0.0.0</IP>
+  <ServerPort>27016</ServerPort>
+  <ServerName>{esc(server)}</ServerName>
+  <WorldName>{esc(name)}</WorldName>
+  <PremadeCheckpointPath>{esc(win)}</PremadeCheckpointPath>
+</MyConfigDedicated>
+""")
+    print(f"[winebox] new server config: world '{name}' from scenario '{world}'")
+    sys.exit(0)
+t = open(cfg, encoding="utf-8-sig").read()
+def put(tag, val, t):
+    if re.search(rf"<{tag}\s*/>", t): return re.sub(rf"<{tag}\s*/>", f"<{tag}>{esc(val)}</{tag}>", t, count=1)
+    if re.search(rf"<{tag}>\s*</{tag}>", t): return re.sub(rf"<{tag}>\s*</{tag}>", f"<{tag}>{esc(val)}</{tag}>", t, count=1)
+    return t  # already set by the user: keep
+t = put("PremadeCheckpointPath", win, t)
+t = put("WorldName", name, t)
+t = put("ServerName", server, t)
+t = t.replace("<OnlineMode>OFFLINE</OnlineMode>", f"<OnlineMode>{mode}</OnlineMode>")
+open(cfg, "w", encoding="utf-8").write(t)
+print(f"[winebox] no world yet: server will create '{name}' from scenario '{world}'")
